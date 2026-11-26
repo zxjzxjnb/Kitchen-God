@@ -3,6 +3,8 @@ import Security
 
 @Observable
 final class KitchenStore {
+    var agentState = AgentState() { didSet { scheduleSaveIfNeeded() } }
+    var persistenceWriter: (Data, URL) throws -> Void = { try $0.write(to: $1, options: [.atomic]) }
     var inventoryItems: [InventoryItem] = [] {
         didSet { scheduleSaveIfNeeded() }
     }
@@ -12,6 +14,10 @@ final class KitchenStore {
     }
     
     var mealPlans: [String: [MealSlot: String]] = [:] {
+        didSet { scheduleSaveIfNeeded() }
+    }
+
+    var completedMeals: [String: Set<MealSlot>] = [:] {
         didSet { scheduleSaveIfNeeded() }
     }
 
@@ -105,10 +111,10 @@ final class KitchenStore {
         let quantity: Double
     }
 
-    init(inMemory: Bool = false) {
+    init(inMemory: Bool = false, storageURL: URL? = nil) {
         self.persistenceEnabled = !inMemory
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        self.fileURL = docs.appendingPathComponent("kitchen_data.json")
+        self.fileURL = storageURL ?? docs.appendingPathComponent("kitchen_data.json")
         self.isLoading = true
         if !inMemory { load() }
         self.isLoading = false
@@ -132,14 +138,25 @@ final class KitchenStore {
         _ dish: String,
         dateKey: String,
         slot: MealSlot,
-        ingredients: [RecipeIngredient] = []
+        ingredients: [RecipeIngredient] = [],
+        source: AgentRecipeSource? = nil
     ) {
         let title = dish.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty else { return }
 
+        let dish: MealDish
+        if source?.kind == .curated, let id = source?.identifier, let recipe = RecipeLibrary.recipe(id: id), recipe.name == title {
+            dish = RecipeLibrary.dish(for: recipe, servings: recipe.servings)
+        } else {
+            dish = MealDish(id: UUID(), name: title, ingredients: ingredients.map { MealIngredient(name: $0.name, quantity: $0.quantity, unit: $0.unit) }, steps: "")
+        }
+        let proposal = MealProposal(id: UUID(), servings: nil, minutes: nil, dishes: [dish], source: source)
+        // A nil source marks a manual entry; only assistant-sourced entries carry provenance.
+        agentState.entries[dateKey + ":" + slot.rawValue] = MealPlanEntry(proposal: source == nil ? proposal : RecipeLibrary.verified(proposal), date: dateKey, slot: slot)
         var day = mealPlans[dateKey] ?? [:]
         day[slot] = title
         mealPlans[dateKey] = day
+        clearMealCompletion(dateKey: dateKey, slot: slot)
 
         var recipesForDay = mealIngredients[dateKey] ?? [:]
         if ingredients.isEmpty {
@@ -157,12 +174,26 @@ final class KitchenStore {
     }
 
     func updateMeal(_ value: String, dateKey: String, slot: MealSlot) {
+        agentState.entries.removeValue(forKey: dateKey + ":" + slot.rawValue)
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         var day = mealPlans[dateKey] ?? [:]
         if trimmed.isEmpty { day.removeValue(forKey: slot) }
-        else { day[slot] = trimmed }
+        else {
+            day[slot] = trimmed
+            agentState.entries[dateKey + ":" + slot.rawValue] = MealPlanEntry(proposal: MealProposal(id: UUID(), servings: nil, minutes: nil, dishes: [MealDish(id: UUID(), name: trimmed, ingredients: [], steps: "")]), date: dateKey, slot: slot)
+        }
         mealPlans[dateKey] = day
         clearMealIngredients(dateKey: dateKey, slot: slot)
+        clearMealCompletion(dateKey: dateKey, slot: slot)
+    }
+
+    func isMealCompleted(dateKey: String, slot: MealSlot) -> Bool {
+        completedMeals[dateKey]?.contains(slot) == true
+    }
+
+    private func clearMealCompletion(dateKey: String, slot: MealSlot) {
+        guard var slots = completedMeals[dateKey], slots.remove(slot) != nil else { return }
+        completedMeals[dateKey] = slots.isEmpty ? nil : slots
     }
 
     func clearMealIngredients(dateKey: String, slot: MealSlot) {
@@ -187,7 +218,6 @@ final class KitchenStore {
             )
         )
         hydrationState = state
-        showToast("已记录 \(amountML)ml \(drinkName)", kind: .success)
     }
 
     func preferredShoppingDay(for mealDate: String) -> String {
@@ -225,7 +255,7 @@ final class KitchenStore {
             if let index = shoppingState.items.firstIndex(where: {
                 !$0.isChecked &&
                 $0.unit == ingredient.unit &&
-                KitchenData.isLikelySameIngredient($0.name, ingredient.name)
+                KitchenData.isSameTrackedIngredient($0.name, ingredient.name)
             }) {
                 let currentQuantity = Double(shoppingState.items[index].quantity) ?? 0
                 shoppingState.items[index].quantity = (currentQuantity + purchaseQuantity).cleanString
@@ -260,6 +290,51 @@ final class KitchenStore {
         return ShoppingSyncSummary(addedNames: addedNames, updatedNames: updatedNames)
     }
 
+    /// Adds a typed line such as "鸡蛋 12个", topping up an unchecked row for the same ingredient and unit.
+    @discardableResult
+    func addShoppingEntry(_ text: String, day: String = "") -> ShoppingItem? {
+        guard let entry = KitchenData.parseShoppingEntry(text) else { return nil }
+        if let index = shoppingState.items.firstIndex(where: {
+            !$0.isChecked && $0.unit == entry.unit && KitchenData.isSameTrackedIngredient($0.name, entry.name)
+        }) {
+            let total = shoppingState.items[index].quantityValue + (Double(entry.quantity) ?? 1)
+            shoppingState.items[index].quantity = total.cleanString
+            return shoppingState.items[index]
+        }
+        let category = KitchenData.categoryGuess(for: entry.name)
+        let item = ShoppingItem(
+            name: entry.name,
+            quantity: entry.quantity,
+            unit: entry.unit,
+            category: category,
+            day: day,
+            isChecked: false,
+            estimatedUnitPrice: KitchenData.estimatedUnitPrice(for: entry.name, category: category, unit: entry.unit)
+        )
+        shoppingState.items.append(item)
+        return item
+    }
+
+    /// Puts a stocked ingredient on the shopping list; returns false when it is already waiting there.
+    @discardableResult
+    func addToShoppingList(restocking item: InventoryItem) -> Bool {
+        guard !shoppingState.items.contains(where: {
+            !$0.isChecked && KitchenData.isSameTrackedIngredient($0.name, item.name)
+        }) else { return false }
+        shoppingState.items.append(
+            ShoppingItem(
+                name: item.name,
+                quantity: KitchenData.restockQuantity(for: item.unit).cleanString,
+                unit: item.unit,
+                category: item.category,
+                day: "",
+                isChecked: false,
+                estimatedUnitPrice: item.effectiveUnitPrice
+            )
+        )
+        return true
+    }
+
     func recordWaste(for item: InventoryItem, dateKey: String = DateHelper.todayKey) {
         let estimatedAmount = item.estimatedRemainingValue
         guard estimatedAmount > 0 else { return }
@@ -278,7 +353,7 @@ final class KitchenStore {
         guard !item.name.isEmpty else { return }
 
         if let index = inventoryItems.firstIndex(where: {
-            KitchenData.isLikelySameIngredient($0.name, item.name) && $0.unit == item.unit
+            KitchenData.isSameTrackedIngredient($0.name, item.name) && $0.unit == item.unit
         }) {
             // Merge quantity into existing inventory item
             let current = Double(inventoryItems[index].quantity) ?? 0
@@ -308,36 +383,89 @@ final class KitchenStore {
     /// When a meal is marked as eaten, deduct its saved recipe ingredients from inventory.
     @discardableResult
     func completeMeal(dateKey: String, slot: MealSlot) -> Bool {
-        guard let meals = mealPlans[dateKey], let dish = meals[slot], !dish.isEmpty else { return false }
+        guard let dish = mealPlans[dateKey]?[slot], !dish.isEmpty,
+              !isMealCompleted(dateKey: dateKey, slot: slot) else { return false }
 
-        guard !dish.hasPrefix("✅") else { return false }
-        var didDeductIngredients = false
+        let beforeInventory = inventoryItems
+        let didDeductIngredients = adjustInventory(forMealAt: dateKey, slot: slot, sign: -1)
+        agentState.deductions[dateKey + ":" + slot.rawValue] = beforeInventory.compactMap { item in
+            let after = inventoryItems.first(where: { $0.id == item.id })?.quantityValue ?? 0
+            let delta = item.quantityValue - after
+            guard delta > 0 else { return nil }
+            var deduction = item; deduction.quantity = delta.cleanString; return deduction
+        }
+        completedMeals[dateKey, default: []].insert(slot)
+        return didDeductIngredients
+    }
 
-        if let ingredients = mealIngredients[dateKey]?[slot] {
-            for ingredient in ingredients where ingredient.quantity > 0 {
-                let category = KitchenData.categoryGuess(for: ingredient.name)
-                let unitPrice = KitchenData.estimatedUnitPrice(
-                    for: ingredient.name,
-                    category: category,
-                    unit: ingredient.unit
-                )
-                didDeductIngredients = adjustInventory(
-                    using: PurchaseBucket(
-                        name: ingredient.name,
-                        unit: ingredient.unit,
-                        category: category,
-                        unitPrice: unitPrice,
-                        quantity: 0
-                    ),
-                    deltaQuantity: -ingredient.quantity
-                ) || didDeductIngredients
+    /// Reverses `completeMeal`, returning the recipe ingredients to inventory.
+    @discardableResult
+    func undoCompleteMeal(dateKey: String, slot: MealSlot) -> Bool {
+        guard isMealCompleted(dateKey: dateKey, slot: slot) else { return false }
+        let key = dateKey + ":" + slot.rawValue
+        var didRestore = false
+        if let before = agentState.deductions[key] {
+            for item in before {
+                // Restore only the quantity actually deducted, without clobbering later purchases.
+                let delta = item.quantityValue
+                if let index = inventoryItems.firstIndex(where: { $0.id == item.id }) {
+                    inventoryItems[index].quantity = (inventoryItems[index].quantityValue + delta).cleanString
+                } else { inventoryItems.append(item) }
+                didRestore = true
+            }
+            agentState.deductions.removeValue(forKey: key)
+        }
+        clearMealCompletion(dateKey: dateKey, slot: slot)
+        return didRestore
+    }
+
+    func toggleMealCompletion(dateKey: String, slot: MealSlot) {
+        if isMealCompleted(dateKey: dateKey, slot: slot) {
+            if undoCompleteMeal(dateKey: dateKey, slot: slot) {
+                showToast("库存已恢复")
+            }
+        } else if completeMeal(dateKey: dateKey, slot: slot) {
+            showToast("库存已扣减", kind: .success)
+        }
+    }
+
+    @discardableResult
+    private func adjustInventory(forMealAt dateKey: String, slot: MealSlot, sign: Double) -> Bool {
+        var didAdjust = false
+        guard sign < 0 else { return false }
+        for ingredient in mealIngredients[dateKey]?[slot] ?? [] where ingredient.quantity > 0 {
+            var remaining = ingredient.quantity
+            let ids = inventoryItems.filter {
+                $0.unit == ingredient.unit && KitchenData.isSameTrackedIngredient($0.name, ingredient.name) &&
+                ($0.expiryDate.map { $0 >= DateHelper.todayKey } ?? true)
+            }.sorted { ($0.expiryDate ?? "9999") < ($1.expiryDate ?? "9999") }.map(\.id)
+            for id in ids where remaining > 0 {
+                guard let index = inventoryItems.firstIndex(where: { $0.id == id }) else { continue }
+                let available = max(0, inventoryItems[index].quantityValue)
+                let deduction = min(remaining, available)
+                guard deduction > 0 else { continue }
+                remaining -= deduction; didAdjust = true
+                if deduction == available { inventoryItems.remove(at: index) }
+                else { inventoryItems[index].quantity = (available - deduction).cleanString }
             }
         }
+        return didAdjust
+    }
 
-        var day = mealPlans[dateKey] ?? [:]
-        day[slot] = "✅ " + dish
-        mealPlans[dateKey] = day
-        return didDeductIngredients
+    /// Older builds stored completion as a "✅" prefix on the dish name.
+    static func migrateLegacyCompletionMarks(
+        _ plans: [String: [MealSlot: String]],
+        completed: [String: Set<MealSlot>]
+    ) -> (plans: [String: [MealSlot: String]], completed: [String: Set<MealSlot>]) {
+        var plans = plans
+        var completed = completed
+        for (dateKey, day) in plans {
+            for (slot, dish) in day where dish.hasPrefix("✅") {
+                plans[dateKey]?[slot] = String(dish.dropFirst()).trimmingCharacters(in: .whitespaces)
+                completed[dateKey, default: []].insert(slot)
+            }
+        }
+        return (plans, completed)
     }
 
     /// Checkout: finalize a shopping trip with editable line items, sync to inventory & budget
@@ -399,9 +527,9 @@ final class KitchenStore {
         saveTask?.cancel()
         saveTask = Task {
             try? await Task.sleep(for: .seconds(0.5))
-            if !Task.isCancelled {
-                save()
-            }
+            guard !Task.isCancelled else { return }
+            saveTask = nil
+            do { try save() } catch { showToast("保存失败：" + error.localizedDescription, kind: .error) }
         }
     }
 
@@ -410,22 +538,50 @@ final class KitchenStore {
         scheduleSave()
     }
 
-    private func save() {
-        let dataToSave = SerializedData(
+    private func save() throws {
+        var dataToSave = SerializedData(
             inventoryItems: inventoryItems,
             shoppingState: shoppingState,
             mealPlans: mealPlans,
+            completedMeals: completedMeals,
             mealIngredients: mealIngredients,
             budgetState: budgetState,
             hydrationState: hydrationState,
             aiBaseURL: aiBaseURL,
             aiModel: aiModel
         )
+        dataToSave.agentState = agentState
+        let data = try JSONEncoder().encode(dataToSave)
+        if persistenceEnabled { try persistenceWriter(data, fileURL) }
+    }
+
+    func agentSnapshot() -> AgentKitchenSnapshot {
+        AgentKitchenSnapshot(inventory: inventoryItems, shopping: shoppingState, plans: mealPlans,
+            ingredients: mealIngredients, completed: completedMeals, budget: budgetState,
+            profile: agentState.profile, entries: agentState.entries, deductions: agentState.deductions)
+    }
+    func restoreAgentSnapshot(_ snapshot: AgentKitchenSnapshot) {
+        inventoryItems = snapshot.inventory; shoppingState = snapshot.shopping
+        mealPlans = snapshot.plans; mealIngredients = snapshot.ingredients
+        completedMeals = snapshot.completed; budgetState = snapshot.budget
+        agentState.profile = snapshot.profile; agentState.entries = snapshot.entries
+        agentState.deductions = snapshot.deductions
+    }
+    func atomicAgentWrite(_ body: () throws -> Void) throws {
+        let before = agentSnapshot(); let oldAgent = agentState
+        let wasLoading = isLoading
+        isLoading = true
+        defer { isLoading = wasLoading }
         do {
-            let data = try JSONEncoder().encode(dataToSave)
-            try data.write(to: fileURL, options: [.atomic])
+            try body()
+            try save()
+            // A successful write also persists the manual changes queued for autosave.
+            saveTask?.cancel()
+            saveTask = nil
         } catch {
-            print("Failed to save data: \(error)")
+            restoreAgentSnapshot(before)
+            agentState = oldAgent
+            throw error
         }
     }
 
@@ -440,12 +596,26 @@ final class KitchenStore {
         do {
             let data = try Data(contentsOf: fileURL)
             let savedData = try JSONDecoder().decode(SerializedData.self, from: data)
+            if savedData.agentState == nil {
+                let backup = fileURL.deletingPathExtension().appendingPathExtension("pre-agent.json")
+                if !FileManager.default.fileExists(atPath: backup.path) { try data.write(to: backup, options: [.atomic]) }
+            }
+            agentState = savedData.agentState ?? AgentState()
             inventoryItems = savedData.inventoryItems
             shoppingState = savedData.shoppingState
-            mealPlans = savedData.mealPlans
+            (mealPlans, completedMeals) = Self.migrateLegacyCompletionMarks(
+                savedData.mealPlans,
+                completed: savedData.completedMeals ?? [:]
+            )
             mealIngredients = savedData.mealIngredients
             budgetState = savedData.budgetState
             hydrationState = savedData.hydrationState ?? HydrationState()
+            if savedData.agentState == nil {
+                for (date, meals) in mealPlans { for (slot, name) in meals {
+                    let dish = MealDish(id: UUID(), name: name, ingredients: mealIngredients[date]?[slot] ?? [], steps: "")
+                    agentState.entries[date + ":" + slot.rawValue] = MealPlanEntry(proposal: MealProposal(id: UUID(), servings: nil, minutes: nil, dishes: [dish]), date: date, slot: slot)
+                } }
+            }
             migratePurchaseTransactionsIfNeeded()
             if let legacyAPIKey = savedData.legacyAiApiKey,
                !legacyAPIKey.isEmpty,
@@ -477,6 +647,7 @@ final class KitchenStore {
                 .dinner: "番茄炒蛋"
             ]
         ]
+        completedMeals = [:]
         mealIngredients = [:]
         budgetState = BudgetState.sample
         hydrationState = HydrationState.sample
@@ -570,7 +741,7 @@ final class KitchenStore {
         guard !bucket.name.isEmpty else { return false }
 
         if let index = inventoryItems.firstIndex(where: {
-            KitchenData.isLikelySameIngredient($0.name, bucket.name) && $0.unit == bucket.unit
+            KitchenData.isSameTrackedIngredient($0.name, bucket.name) && $0.unit == bucket.unit
         }) {
             let current = Double(inventoryItems[index].quantity) ?? 0
             let next = current + deltaQuantity
@@ -613,7 +784,7 @@ final class KitchenStore {
 
     private func updateInventoryMetadata(using bucket: PurchaseBucket) {
         guard let index = inventoryItems.firstIndex(where: {
-            KitchenData.isLikelySameIngredient($0.name, bucket.name) && $0.unit == bucket.unit
+            KitchenData.isSameTrackedIngredient($0.name, bucket.name) && $0.unit == bucket.unit
         }) else {
             return
         }
@@ -714,9 +885,11 @@ final class KitchenStore {
     }
 
     private struct SerializedData: Codable {
+        var agentState: AgentState?
         let inventoryItems: [InventoryItem]
         let shoppingState: ShoppingState
         let mealPlans: [String: [MealSlot: String]]
+        var completedMeals: [String: Set<MealSlot>]?
         let mealIngredients: [String: [MealSlot: [MealIngredient]]]
         let budgetState: BudgetState
         var hydrationState: HydrationState?
@@ -725,9 +898,11 @@ final class KitchenStore {
         var aiModel: String?
 
         enum CodingKeys: String, CodingKey {
+            case agentState
             case inventoryItems
             case shoppingState
             case mealPlans
+            case completedMeals
             case mealIngredients
             case budgetState
             case hydrationState
@@ -740,6 +915,7 @@ final class KitchenStore {
             inventoryItems: [InventoryItem],
             shoppingState: ShoppingState,
             mealPlans: [String: [MealSlot: String]],
+            completedMeals: [String: Set<MealSlot>],
             mealIngredients: [String: [MealSlot: [MealIngredient]]],
             budgetState: BudgetState,
             hydrationState: HydrationState?,
@@ -749,6 +925,7 @@ final class KitchenStore {
             self.inventoryItems = inventoryItems
             self.shoppingState = shoppingState
             self.mealPlans = mealPlans
+            self.completedMeals = completedMeals
             self.mealIngredients = mealIngredients
             self.budgetState = budgetState
             self.hydrationState = hydrationState
@@ -759,9 +936,11 @@ final class KitchenStore {
 
         init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
+            agentState = try container.decodeIfPresent(AgentState.self, forKey: .agentState)
             inventoryItems = try container.decode([InventoryItem].self, forKey: .inventoryItems)
             shoppingState = try container.decode(ShoppingState.self, forKey: .shoppingState)
             mealPlans = try container.decode([String: [MealSlot: String]].self, forKey: .mealPlans)
+            completedMeals = try container.decodeIfPresent([String: Set<MealSlot>].self, forKey: .completedMeals)
             mealIngredients = try container.decodeIfPresent(
                 [String: [MealSlot: [MealIngredient]]].self,
                 forKey: .mealIngredients
@@ -775,9 +954,11 @@ final class KitchenStore {
 
         func encode(to encoder: Encoder) throws {
             var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encodeIfPresent(agentState, forKey: .agentState)
             try container.encode(inventoryItems, forKey: .inventoryItems)
             try container.encode(shoppingState, forKey: .shoppingState)
             try container.encode(mealPlans, forKey: .mealPlans)
+            try container.encodeIfPresent(completedMeals, forKey: .completedMeals)
             try container.encode(mealIngredients, forKey: .mealIngredients)
             try container.encode(budgetState, forKey: .budgetState)
             try container.encodeIfPresent(hydrationState, forKey: .hydrationState)

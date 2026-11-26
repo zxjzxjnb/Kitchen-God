@@ -7,93 +7,137 @@ struct InventoryPage: View {
     @State private var showingAddForm = false
     @State private var editingItem: InventoryItem?
     @State private var removalCandidate: InventoryItem?
+
     private var filteredItems: [InventoryItem] {
         store.inventoryItems.filter { selectedCategory == "全部" || $0.category == selectedCategory }
     }
 
-    private var categoryCounts: [String: Int] {
-        Dictionary(grouping: store.inventoryItems, by: \.category).mapValues { $0.count }
+    private var presentCategories: [String] {
+        let used = Set(store.inventoryItems.map(\.category))
+        return KitchenData.categories.filter(used.contains) + used.subtracting(KitchenData.categories).sorted()
     }
 
     private var priorityItems: [InventoryItem] {
         filteredItems.filter { insight(for: $0).focus != nil }.sorted(by: sortItems)
     }
 
-    private var categorySections: [InventoryCategoryGroup] {
+    private var categorySections: [(category: String, items: [InventoryItem])] {
         let grouped = Dictionary(grouping: filteredItems.filter { insight(for: $0).focus == nil }, by: \.category)
-        let categories = KitchenData.categories + grouped.keys.filter { !KitchenData.categories.contains($0) }.sorted()
-        return categories.compactMap { category in
+        return presentCategories.compactMap { category in
             guard let items = grouped[category], !items.isEmpty else { return nil }
-            return InventoryCategoryGroup(category: category, items: items.sorted(by: sortItems),
-                                          criticalCount: 0, upcomingCount: 0)
+            return (category, items.sorted(by: sortItems))
         }
     }
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    InventoryCategoryFilter(selectedCategory: $selectedCategory, counts: categoryCounts)
+        List {
+            if presentCategories.count > 1 {
+                CategoryFilterBar(categories: presentCategories, selection: $selectedCategory)
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+            }
 
-                    if filteredItems.isEmpty {
-                        EmptyStateCard(symbol: "archivebox", title: "暂无食材", subtitle: "")
-                    } else {
-                        if !priorityItems.isEmpty {
-                            inventorySection(title: "需要处理", items: priorityItems)
-                        }
-                        ForEach(categorySections) { section in
-                            inventorySection(title: section.category, items: section.items)
-                        }
-                    }
-                }
-                .padding(.horizontal)
-                .padding(.vertical, 12)
+            if !priorityItems.isEmpty {
+                inventorySection(title: "需要处理", items: priorityItems)
             }
-            .background(KitchenTheme.background)
-            .navigationTitle("库存管理")
-            .animation(.snappy(duration: 0.28), value: selectedCategory)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button { showingAddForm = true } label: {
-                        Image(systemName: "plus")
-                    }
+            ForEach(categorySections, id: \.category) { section in
+                inventorySection(title: selectedCategory == "全部" ? section.category : "", items: section.items)
+            }
+        }
+        .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .background(KitchenTheme.background)
+        .overlay {
+            if filteredItems.isEmpty {
+                ContentUnavailableView("还没有食材", systemImage: "archivebox")
+            }
+        }
+        .navigationTitle(KitchenRoute.inventory.title)
+        .navigationBarTitleDisplayMode(.inline)
+        .animation(.snappy(duration: 0.28), value: selectedCategory)
+        .onChange(of: presentCategories) { _, categories in
+            if !categories.contains(selectedCategory) { selectedCategory = "全部" }
+        }
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button { showingAddForm = true } label: { Image(systemName: "plus") }
                     .accessibilityLabel("添加食材")
+            }
+        }
+        .sheet(isPresented: $showingAddForm) {
+            AddInventorySheet { addInventoryItem($0) }
+        }
+        .sheet(item: $editingItem) { item in
+            InventoryEditSheet(
+                item: item,
+                onSave: { updated in
+                    guard let index = store.inventoryItems.firstIndex(where: { $0.id == updated.id }) else { return }
+                    store.inventoryItems[index] = updated
+                },
+                onDelete: { removalCandidate = item }
+            )
+        }
+        .confirmationDialog(
+            removalCandidate?.name ?? "",
+            isPresented: Binding(
+                get: { removalCandidate != nil },
+                set: { if !$0 { removalCandidate = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: removalCandidate
+        ) { item in
+            Button("用完了") { consumeInventoryItem(item) }
+            if !isOnShoppingList(item) {
+                Button("用完了，加入购物清单") {
+                    store.addToShoppingList(restocking: item)
+                    consumeInventoryItem(item)
+                    store.showToast("\(item.name)已加入购物清单", kind: .success)
                 }
             }
-            .sheet(isPresented: $showingAddForm) {
-                AddInventorySheet { addInventoryItem($0) }
+            Button("丢弃（浪费 \(item.estimatedRemainingValue.currencyText)）", role: .destructive) {
+                discardInventoryItem(item)
             }
-            .sheet(item: $editingItem) { item in
-                InventoryEditSheet(
+            Button("取消", role: .cancel) { removalCandidate = nil }
+        }
+    }
+
+    private func isOnShoppingList(_ item: InventoryItem) -> Bool {
+        store.shoppingState.items.contains { !$0.isChecked && KitchenData.isSameTrackedIngredient($0.name, item.name) }
+    }
+
+    private func restock(_ item: InventoryItem) {
+        if store.addToShoppingList(restocking: item) {
+            store.showToast("\(item.name)已加入购物清单", kind: .success)
+        } else {
+            store.showToast("\(item.name)已在购物清单", kind: .info)
+        }
+    }
+
+    private func inventorySection(title: String, items: [InventoryItem]) -> some View {
+        Section {
+            ForEach(items) { item in
+                InventoryItemRow(
                     item: item,
-                    onSave: { updated in
-                        guard let index = store.inventoryItems.firstIndex(where: { $0.id == updated.id }) else { return }
-                        store.inventoryItems[index] = updated
-                        store.showToast("已更新 \(updated.name)")
-                    },
-                    onDelete: { prepareRemoval(for: item) }
+                    status: insight(for: item).status,
+                    onAdjust: { adjustQuantity(for: item, delta: $0) },
+                    onEdit: { editingItem = item }
                 )
-            }
-            .confirmationDialog(
-                removalCandidate == nil ? "移除库存" : "如何处理 \(removalCandidate?.name ?? "")？",
-                isPresented: Binding(
-                    get: { removalCandidate != nil },
-                    set: { if !$0 { removalCandidate = nil } }
-                ),
-                titleVisibility: .visible
-            ) {
-                if let item = removalCandidate {
-                    Button("标记为已用完") { consumeInventoryItem(item) }
-                    Button("标记为丢弃并计入浪费 \(item.estimatedRemainingValue.currencyText)", role: .destructive) {
-                        discardInventoryItem(item)
-                    }
+                .swipeActions(edge: .trailing) {
+                    Button("移除") { removalCandidate = item }
+                        .tint(KitchenTheme.danger)
                 }
-                Button("取消", role: .cancel) { removalCandidate = nil }
-            } message: {
-                if let item = removalCandidate {
-                    Text("剩余价值约 \(item.estimatedRemainingValue.currencyText)。")
+                .swipeActions(edge: .leading) {
+                    Button("加入购物") { restock(item) }
+                        .tint(KitchenTheme.brandCrimson)
+                }
+                .contextMenu {
+                    Button("编辑") { editingItem = item }
+                    Button("加入购物清单") { restock(item) }
+                    Button("移除", role: .destructive) { removalCandidate = item }
                 }
             }
+        } header: {
+            if !title.isEmpty { Text(title) }
         }
     }
 
@@ -115,32 +159,31 @@ struct InventoryPage: View {
             usageSuggestion: InventoryRecommendation.suggestion(for: trimmed, category: form.category)
         )
         store.inventoryItems.append(item)
-        store.showToast("\(trimmed),我记下了。", kind: .success)
         showingAddForm = false
     }
 
     private func adjustQuantity(for item: InventoryItem, delta: Double) {
         guard let index = store.inventoryItems.firstIndex(where: { $0.id == item.id }) else { return }
         let current = Double(store.inventoryItems[index].quantity) ?? 0
-        let updated = max(0, current + delta)
-        store.inventoryItems[index].quantity = updated.cleanString
-    }
-
-    private func prepareRemoval(for item: InventoryItem) {
-        removalCandidate = item
+        let next = current + delta
+        // Nothing left: ask whether it was used up or thrown away, and offer to buy it again.
+        guard next > 0 else {
+            removalCandidate = item
+            return
+        }
+        store.inventoryItems[index].quantity = next.cleanString
     }
 
     private func consumeInventoryItem(_ item: InventoryItem) {
         store.inventoryItems.removeAll { $0.id == item.id }
         removalCandidate = nil
-        store.showToast("记下了,这份\(item.name)吃完了。", kind: .success)
     }
 
     private func discardInventoryItem(_ item: InventoryItem) {
         store.recordWaste(for: item)
         store.inventoryItems.removeAll { $0.id == item.id }
         removalCandidate = nil
-        store.showToast("可惜,这份\(item.name)算浪费了。", kind: .warning)
+        store.showToast("已计入浪费 \(item.estimatedRemainingValue.currencyText)", kind: .warning)
     }
 
     private func sortItems(_ lhs: InventoryItem, _ rhs: InventoryItem) -> Bool {
@@ -163,11 +206,5 @@ struct InventoryPage: View {
 
     private func insight(for item: InventoryItem) -> InventoryItemInsight {
         AlertEngine.insight(for: item)
-    }
-
-    private func inventorySection(title: String, items: [InventoryItem]) -> some View {
-        InventorySection(title: title, items: items, insight: insight(for:),
-                         onAdjust: { item, delta in adjustQuantity(for: item, delta: delta) },
-                         onDelete: prepareRemoval, onEdit: { editingItem = $0 })
     }
 }

@@ -5,10 +5,17 @@ struct ShoppingPage: View {
 
     @State private var form = ShoppingItemForm()
     @State private var selectedCategory = "全部"
-    @State private var showingAddForm = false
-    @State private var showingFixedDays = false
+    @State private var quickEntry = ""
+    @FocusState private var quickEntryFocused: Bool
+    @State private var editingItem: ShoppingItem?
     @State private var showingSchedule = false
     @State private var showingCheckout = false
+
+    /// Low stock that is not on the list yet: one tap away from being bought.
+    private var restockCandidates: [InventoryItem] {
+        KitchenBrief.restockCandidates(store: store)
+            .filter { selectedCategory == "全部" || $0.category == selectedCategory }
+    }
 
     private var currentWeekDates: [Date] {
         DateHelper.weekDates(from: DateHelper.weekStart(for: Date()))
@@ -16,10 +23,6 @@ struct ShoppingPage: View {
 
     private var resolvedDays: [String] {
         store.shoppingState.resolvedShopDays(for: currentWeekDates)
-    }
-
-    private var completedCount: Int {
-        store.shoppingState.items.filter { $0.isChecked }.count
     }
 
     private var checkedItems: [ShoppingItem] {
@@ -34,154 +37,310 @@ struct ShoppingPage: View {
         store.shoppingState.itemGroups(category: selectedCategory)
     }
 
+    private var presentCategories: [String] {
+        let used = Set(store.shoppingState.items.map(\.category))
+        return KitchenData.categories.filter(used.contains) + used.subtracting(KitchenData.categories).sorted()
+    }
+
+    private func shopDays(including day: String) -> [String] {
+        Array(Set(resolvedDays + [DateHelper.todayKey, day])).filter { !$0.isEmpty }.sorted()
+    }
+
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
+        List {
+            if presentCategories.count > 1 {
+                CategoryFilterBar(categories: presentCategories, selection: $selectedCategory)
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+            }
+
+            ForEach(itemGroups) { group in
+                Section {
+                    ForEach(group.items) { item in
+                        ShoppingItemRow(item: item) { toggleItem(item) }
+                            .swipeActions(edge: .trailing) {
+                                Button("删除", role: .destructive) { deleteItem(item) }
+                                Button("编辑") { edit(item) }
+                            }
+                            .swipeActions(edge: .leading) {
+                                if item.day != DateHelper.todayKey {
+                                    Button("今天") { assignItemToDay(item, day: DateHelper.todayKey) }
+                                        .tint(KitchenTheme.brandCrimson)
+                                }
+                            }
+                            .contextMenu {
+                                Button("编辑") { edit(item) }
+                                Picker("购物日", selection: Binding(
+                                    get: { item.day },
+                                    set: { assignItemToDay(item, day: $0) }
+                                )) {
+                                    Text("未分配").tag("")
+                                    ForEach(shopDays(including: item.day), id: \.self) { day in
+                                        Text(day == DateHelper.todayKey ? "今天" : DateHelper.shortLabel(forKey: day)).tag(day)
+                                    }
+                                }
+                                .pickerStyle(.menu)
+                                Button("删除", role: .destructive) { deleteItem(item) }
+                            }
+                    }
+                } header: {
                     HStack {
-                        Text("\(store.shoppingState.items.count) 项").font(.headline)
+                        Text(group.title())
                         Spacer()
-                        Text("预估 \(store.pendingShoppingEstimate.currencyText)")
-                            .monospacedDigit()
+                        if group.day.isEmpty {
+                            Button("移到今天") { assignVisibleUnassigned() }
+                                .font(.subheadline)
+                        }
                     }
+                    .textCase(nil)
+                }
+            }
 
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            ForEach(["全部"] + KitchenData.categories, id: \.self) { category in
-                                KitchenChip(title: category,
-                                            style: selectedCategory == category ? .filled : .tinted,
-                                            isSelected: selectedCategory == category) {
-                                    selectedCategory = category
-                                }
+            if !restockCandidates.isEmpty {
+                Section("库存不足") {
+                    ForEach(restockCandidates) { item in
+                        Button {
+                            store.addToShoppingList(restocking: item)
+                        } label: {
+                            HStack(spacing: KitchenTheme.Spacing.md) {
+                                Image(systemName: "plus.circle")
+                                    .font(.title3)
+                                    .foregroundStyle(KitchenTheme.brandForeground)
+                                Text(item.name)
+                                    .foregroundStyle(KitchenTheme.textPrimary)
+                                Spacer(minLength: 0)
+                                Text("剩 \(item.quantity)\(item.unit)")
+                                    .font(.subheadline.monospacedDigit())
+                                    .foregroundStyle(KitchenTheme.textSecondary)
                             }
+                            .contentShape(Rectangle())
                         }
-                    }
-
-                    if itemGroups.isEmpty {
-                        EmptyStateCard(symbol: "cart", title: "暂无采购项", subtitle: "")
-                    } else {
-                        ForEach(itemGroups) { group in
-                            VStack(alignment: .leading, spacing: 8) {
-                                HStack {
-                                    Text(group.title()).font(.headline)
-                                        .accessibilityAddTraits(.isHeader)
-                                    Spacer()
-                                    if group.day.isEmpty {
-                                        Button("分配到今天") { assignVisibleUnassigned() }
-                                            .font(.caption)
-                                            .frame(minHeight: 44)
-                                    }
-                                }
-                                VStack(spacing: 0) {
-                                    ForEach(Array(group.items.enumerated()), id: \.element.id) { index, item in
-                                        ShoppingItemRow(item: item, onToggle: { toggleItem(item) },
-                                                        onDelete: { deleteItem(item) },
-                                                        shopDays: Array(Set(resolvedDays + [DateHelper.todayKey, item.day])).filter { !$0.isEmpty }.sorted(),
-                                                        onAssign: { assignItemToDay(item, day: $0) })
-                                        if index < group.items.count - 1 { Divider() }
-                                    }
-                                }
-                                .padding(.horizontal, 12)
-                                .background(KitchenTheme.surface, in: RoundedRectangle(cornerRadius: KitchenTheme.Radius.md))
-                            }
-                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("把\(item.name)加入购物清单")
+                        .accessibilityValue("剩 \(item.quantity)\(item.unit)")
                     }
                 }
-                .padding()
             }
-            .background(KitchenTheme.background)
-            .safeAreaInset(edge: .bottom, spacing: 0) { checkoutBottomBar }
-            .navigationTitle("购物清单")
-            .animation(.snappy(duration: 0.22), value: completedCount)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button { showingSchedule = true } label: { Image(systemName: "calendar") }
-                        .accessibilityLabel("购物日")
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button { showingAddForm = true } label: { Image(systemName: "plus") }
-                        .accessibilityLabel("添加采购项")
-                }
-            }
-            .sheet(isPresented: $showingAddForm) {
-                AddShoppingItemSheet(form: $form, shopDays: Array(Set(resolvedDays + [DateHelper.todayKey, form.day])).filter { !$0.isEmpty }.sorted()) {
-                    addManualShoppingItem()
-                }
-            }
-            .sheet(isPresented: $showingSchedule) {
-                NavigationStack {
-                    Form {
-                        Section {
-                            ForEach(currentWeekDates, id: \.self) { date in
-                                let key = DateHelper.key(for: date)
-                                Toggle("\(DateHelper.weekdayName(for: date)) \(DateHelper.monthDayString(date))", isOn: Binding(
-                                    get: { resolvedDays.contains(key) },
-                                    set: { _ in toggleShoppingDay(key) }
-                                ))
-                            }
-                        }
-                        Section { Button("每周重复…") { showingFixedDays = true } }
-                    }
-                    .navigationTitle("购物日")
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar { ToolbarItem(placement: .confirmationAction) {
-                        Button("完成") { showingSchedule = false }
-                    } }
-                    .sheet(isPresented: $showingFixedDays) { FixedShopDaysSheet() }
-                }
-            }
-            .sheet(isPresented: $showingCheckout) { CheckoutSheet(checkedItems: checkedItems) }
         }
+        .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .background(KitchenTheme.background)
+        .scrollDismissesKeyboard(.interactively)
+        .overlay {
+            if itemGroups.isEmpty && restockCandidates.isEmpty && !quickEntryFocused {
+                ContentUnavailableView("清单是空的", systemImage: "cart")
+            }
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(spacing: KitchenTheme.Spacing.sm) {
+                quickAddField
+                if !quickEntryFocused { checkoutButton }
+            }
+            .padding(.horizontal, KitchenTheme.Spacing.lg)
+            .padding(.top, KitchenTheme.Spacing.sm)
+            .padding(.bottom, KitchenTheme.Spacing.sm)
+            .background(KitchenTheme.background)
+        }
+        .navigationTitle(KitchenRoute.shopping.title)
+        .navigationBarTitleDisplayMode(.inline)
+        .animation(.snappy(duration: 0.22), value: checkedItems.count)
+        .onChange(of: presentCategories) { _, categories in
+            if !categories.contains(selectedCategory) { selectedCategory = "全部" }
+        }
+        .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                Button { showingSchedule = true } label: { Image(systemName: "calendar") }
+                    .accessibilityLabel("购物日")
+            }
+            if quickEntryFocused {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { quickEntryFocused = false }
+                }
+            }
+        }
+        .sheet(item: $editingItem) { item in
+            EditShoppingItemSheet(form: $form, shopDays: shopDays(including: form.day)) {
+                saveEdits(to: item)
+            }
+        }
+        .sheet(isPresented: $showingSchedule) {
+            ShoppingScheduleSheet(weekDates: currentWeekDates)
+        }
+        .sheet(isPresented: $showingCheckout) { CheckoutSheet(checkedItems: checkedItems) }
+    }
+
+    /// Typing a line and pressing return adds it; the keyboard stays up for the next one.
+    private var quickAddField: some View {
+        HStack(spacing: KitchenTheme.Spacing.sm) {
+            Image(systemName: "plus")
+                .font(.body.weight(.semibold))
+                .foregroundStyle(KitchenTheme.brandForeground)
+                .accessibilityHidden(true)
+            TextField("鸡蛋 12个", text: $quickEntry)
+                .focused($quickEntryFocused)
+                .submitLabel(.done)
+                .onSubmit(addQuickEntry)
+                .accessibilityLabel("添加购物项")
+                .accessibilityHint("可以带数量和单位，例如 鸡蛋 12个")
+        }
+        .padding(.horizontal, KitchenTheme.Spacing.lg)
+        .frame(minHeight: 50)
+        .background(KitchenTheme.surface, in: Capsule())
+        .overlay {
+            Capsule().strokeBorder(Color(.separator).opacity(0.25), lineWidth: 0.5)
+        }
+        .contentShape(Capsule())
+        .onTapGesture { quickEntryFocused = true }
     }
 
     @ViewBuilder
-    private var checkoutBottomBar: some View {
-        if completedCount > 0 {
-            VStack(spacing: 0) {
-                Divider()
-
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("已勾选 \(completedCount) 项")
-                            .font(.subheadline.weight(.semibold))
-                        Text("预估 \(checkedEstimatedTotal.currencyText)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    Spacer(minLength: 8)
-
-                    Button {
-                        clearCheckedItems()
-                    } label: {
-                        Image(systemName: "xmark.circle")
-                            .font(.title3.weight(.medium))
-                            .frame(width: 44, height: 44)
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.secondary)
-                    .accessibilityLabel("取消勾选")
-
-                    Button {
-                        showingCheckout = true
-                    } label: {
-                        Label("结算入库", systemImage: "checkmark.circle.fill")
-                            .font(.subheadline.weight(.semibold))
-                            .frame(minWidth: 108)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(KitchenTheme.brandCrimson)
-                    .controlSize(.large)
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                .background(.regularMaterial)
+    private var checkoutButton: some View {
+        if !checkedItems.isEmpty {
+            Button { showingCheckout = true } label: {
+                Text("结算 \(checkedEstimatedTotal.currencyText)")
+                    .font(.body.weight(.semibold).monospacedDigit())
+                    .frame(maxWidth: .infinity)
             }
+            .buttonStyle(.borderedProminent)
+            .tint(KitchenTheme.brandCrimson)
+            .controlSize(.large)
             .transition(.move(edge: .bottom).combined(with: .opacity))
         }
     }
 
     // MARK: - Actions
+
+    private func addQuickEntry() {
+        guard store.addShoppingEntry(quickEntry) != nil else {
+            quickEntryFocused = false
+            return
+        }
+        quickEntry = ""
+        // The new row must be visible even when a category filter was on.
+        selectedCategory = "全部"
+        // Return resigns the field after this handler; take focus back once it has.
+        quickEntryFocused = true
+        Task { @MainActor in quickEntryFocused = true }
+    }
+
+    private func edit(_ item: ShoppingItem) {
+        form = ShoppingItemForm(
+            name: item.name,
+            quantity: item.quantity,
+            unit: item.unit,
+            category: item.category,
+            day: item.day,
+            estimatedUnitPrice: item.estimatedUnitPrice?.cleanString ?? ""
+        )
+        editingItem = item
+    }
+
+    private func saveEdits(to item: ShoppingItem) {
+        let trimmed = form.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let index = store.shoppingState.items.firstIndex(where: { $0.id == item.id }) else { return }
+        store.shoppingState.items[index].name = trimmed
+        store.shoppingState.items[index].quantity = form.quantity.isEmpty ? "1" : form.quantity
+        store.shoppingState.items[index].unit = form.unit
+        store.shoppingState.items[index].category = form.category
+        store.shoppingState.items[index].day = form.day
+        store.shoppingState.items[index].estimatedUnitPrice = Double(form.estimatedUnitPrice)
+        editingItem = nil
+    }
+
+    private func toggleItem(_ item: ShoppingItem) {
+        guard let index = store.shoppingState.items.firstIndex(where: { $0.id == item.id }) else { return }
+        store.shoppingState.items[index].isChecked.toggle()
+    }
+
+    private func deleteItem(_ item: ShoppingItem) {
+        store.shoppingState.items.removeAll { $0.id == item.id }
+    }
+
+    private func assignItemToDay(_ item: ShoppingItem, day: String) {
+        guard let index = store.shoppingState.items.firstIndex(where: { $0.id == item.id }) else { return }
+        store.shoppingState.items[index].day = day
+    }
+
+    private func assignVisibleUnassigned() {
+        for i in store.shoppingState.items.indices where store.shoppingState.items[i].day.isEmpty {
+            if selectedCategory == "全部" || store.shoppingState.items[i].category == selectedCategory {
+                store.shoppingState.items[i].day = DateHelper.todayKey
+            }
+        }
+    }
+}
+
+// MARK: - Shopping Item Row
+
+private struct ShoppingItemRow: View {
+    let item: ShoppingItem
+    let onToggle: () -> Void
+
+    var body: some View {
+        Button(action: onToggle) {
+            HStack(spacing: KitchenTheme.Spacing.md) {
+                Image(systemName: item.isChecked ? "checkmark.circle.fill" : "circle")
+                    .font(.title3)
+                    .foregroundStyle(item.isChecked ? KitchenTheme.brandForeground : KitchenTheme.textTertiary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(item.name)
+                        .strikethrough(item.isChecked)
+                        .foregroundStyle(item.isChecked ? KitchenTheme.textSecondary : KitchenTheme.textPrimary)
+                    Text("\(item.quantity)\(item.unit) · \(item.estimatedTotalCost.currencyText)")
+                        .font(.subheadline)
+                        .foregroundStyle(KitchenTheme.textSecondary)
+                }
+                Spacer(minLength: 0)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(item.name)，\(item.quantity)\(item.unit)")
+        .accessibilityValue(item.isChecked ? "已勾选" : "未勾选")
+        .sensoryFeedback(.selection, trigger: item.isChecked)
+    }
+}
+
+// MARK: - Schedule Sheet
+
+private struct ShoppingScheduleSheet: View {
+    @Environment(KitchenStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
+    let weekDates: [Date]
+
+    @State private var showingFixedDays = false
+
+    private var resolvedDays: [String] {
+        store.shoppingState.resolvedShopDays(for: weekDates)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    ForEach(weekDates, id: \.self) { date in
+                        let key = DateHelper.key(for: date)
+                        Toggle(DateHelper.shortLabel(forKey: key), isOn: Binding(
+                            get: { resolvedDays.contains(key) },
+                            set: { _ in toggleShoppingDay(key) }
+                        ))
+                    }
+                }
+                Section {
+                    NavigationLink("每周购物日") { FixedShopDaysView() }
+                }
+            }
+            .navigationTitle("购物日")
+            .navigationBarTitleDisplayMode(.inline)
+            .navigationDestination(isPresented: $showingFixedDays) { FixedShopDaysView() }
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+    }
 
     private func toggleShoppingDay(_ day: String) {
         if let date = DateHelper.date(from: day) {
@@ -199,58 +358,28 @@ struct ShoppingPage: View {
             store.shoppingState.shopDays.sort()
         }
     }
+}
 
-    private func addManualShoppingItem() {
-        let trimmed = form.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+private struct FixedShopDaysView: View {
+    @Environment(KitchenStore.self) private var store
 
-        store.shoppingState.items.append(
-            ShoppingItem(
-                name: trimmed,
-                quantity: form.quantity.isEmpty ? "1" : form.quantity,
-                unit: form.unit,
-                category: form.category,
-                day: form.day,
-                isChecked: false,
-                estimatedUnitPrice: Double(form.estimatedUnitPrice)
-            )
-        )
-
-        form.name = ""
-        form.quantity = ""
-        form.estimatedUnitPrice = ""
-        store.showToast("\(trimmed),加进清单了。", kind: .success)
-        showingAddForm = false
-    }
-
-    private func toggleItem(_ item: ShoppingItem) {
-        guard let index = store.shoppingState.items.firstIndex(where: { $0.id == item.id }) else { return }
-        store.shoppingState.items[index].isChecked.toggle()
-    }
-
-    private func deleteItem(_ item: ShoppingItem) {
-        store.shoppingState.items.removeAll { $0.id == item.id }
-        store.showToast("已移除 \(item.name)")
-    }
-
-    private func assignItemToDay(_ item: ShoppingItem, day: String) {
-        guard let index = store.shoppingState.items.firstIndex(where: { $0.id == item.id }) else { return }
-        store.shoppingState.items[index].day = day
-        store.showToast("\(item.name) → \(day == DateHelper.todayKey ? "今天" : day)")
-    }
-
-    private func assignVisibleUnassigned() {
-        for i in store.shoppingState.items.indices where store.shoppingState.items[i].day.isEmpty {
-            if selectedCategory == "全部" || store.shoppingState.items[i].category == selectedCategory {
-                store.shoppingState.items[i].day = DateHelper.todayKey
+    var body: some View {
+        Form {
+            ForEach(1...7, id: \.self) { day in
+                Toggle(DateHelper.weekdayNames[day - 1], isOn: Binding(
+                    get: { store.shoppingState.fixedShopWeekdays.contains(day) },
+                    set: { enabled in
+                        if enabled {
+                            store.shoppingState.fixedShopWeekdays.insert(day)
+                        } else {
+                            store.shoppingState.fixedShopWeekdays.remove(day)
+                        }
+                    }
+                ))
             }
         }
-    }
-
-    private func clearCheckedItems() {
-        for index in store.shoppingState.items.indices {
-            store.shoppingState.items[index].isChecked = false
-        }
+        .navigationTitle("每周购物日")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 
@@ -270,80 +399,30 @@ struct CheckoutSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section(header: Text("确认采购明细"), footer: Text("确认后自动入库并记账。")) {
+                Section {
                     ForEach($lineItems) { $item in
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(item.name)
-                                .font(.subheadline.weight(.semibold))
-
-                            HStack(spacing: 8) {
-                                HStack(spacing: 4) {
-                                    Text("数量")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                    TextField("", text: $item.quantity)
-                                        .textFieldStyle(.roundedBorder)
-                                        .keyboardType(.decimalPad)
-                                        .frame(width: 60)
-                                }
-
-                                Text(item.unit)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-
-                                Spacer()
-
-                                HStack(spacing: 4) {
-                                    Text("单价 €")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                    TextField("", value: $item.unitPrice, format: .number)
-                                        .textFieldStyle(.roundedBorder)
-                                        .keyboardType(.decimalPad)
-                                        .frame(width: 70)
-                                }
-                            }
-
-                            HStack {
-                                Spacer()
-                                Text("小计 \(item.totalCost.currencyText)")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        .padding(.vertical, 4)
+                        CheckoutLineRow(item: $item)
                     }
-                    .onDelete { indexSet in
-                        lineItems.remove(atOffsets: indexSet)
-                    }
+                    .onDelete { lineItems.remove(atOffsets: $0) }
                 }
 
                 Section {
-                    HStack {
-                        Text("合计")
-                            .font(.headline)
-                        Spacer()
+                    LabeledContent("合计") {
                         Text(total.currencyText)
                             .font(.headline.monospacedDigit())
+                            .foregroundStyle(KitchenTheme.textPrimary)
                     }
-
-                    Button("确认结算") {
-                        guard store.checkoutShoppingTrip(lineItems: lineItems) else {
-                            store.showToast("请至少保留一项有效的商品名称和数量。", kind: .error)
-                            return
-                        }
-                        store.showToast("搞定,\(lineItems.count) 项进库,共支出 \(total.currencyText)。", kind: .success)
-                        dismiss()
-                    }
-                    .fontWeight(.semibold)
-                    .disabled(lineItems.isEmpty)
                 }
             }
-            .navigationTitle("采购结算")
+            .navigationTitle("结算")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("入库") { confirm() }
+                        .disabled(lineItems.isEmpty)
                 }
             }
         }
@@ -361,106 +440,131 @@ struct CheckoutSheet: View {
             }
         }
     }
-}
 
-// MARK: - Fixed Shop Days Sheet
-
-struct FixedShopDaysSheet: View {
-    @Environment(KitchenStore.self) private var store
-    @Environment(\.dismiss) private var dismiss
-
-    private let weekdayNames = DateHelper.weekdayNames
-
-    var body: some View {
-        @Bindable var store = store
-        NavigationStack {
-            Form {
-                Section(footer: Text("选中的日期每周自动添加。")) {
-                    ForEach(1...7, id: \.self) { day in
-                        let index = day - 1
-                        Toggle(weekdayNames[index], isOn: Binding(
-                            get: { store.shoppingState.fixedShopWeekdays.contains(day) },
-                            set: { enabled in
-                                if enabled {
-                                    store.shoppingState.fixedShopWeekdays.insert(day)
-                                } else {
-                                    store.shoppingState.fixedShopWeekdays.remove(day)
-                                }
-                            }
-                        ))
-                    }
-                }
-            }
-            .navigationTitle("每周固定购物日")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { dismiss() }
-                }
-            }
+    private func confirm() {
+        guard store.checkoutShoppingTrip(lineItems: lineItems) else {
+            store.showToast("至少保留一项有名称和数量的商品", kind: .error)
+            return
         }
-        .presentationDetents([.medium])
+        store.showToast("\(lineItems.count) 项已入库，支出 \(total.currencyText)", kind: .success)
+        dismiss()
     }
 }
 
-// MARK: - Add Shopping Item Sheet
+/// Name and subtotal on top; "quantity unit × € price" below, so the
+/// arithmetic explains the fields without per-field labels.
+struct CheckoutLineRow: View {
+    @Binding var item: PurchaseLineItem
 
-private struct AddShoppingItemSheet: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: KitchenTheme.Spacing.sm) {
+            HStack {
+                Text(item.name)
+                    .fontWeight(.semibold)
+                Spacer()
+                Text(item.totalCost.currencyText)
+                    .monospacedDigit()
+                    .foregroundStyle(KitchenTheme.textSecondary)
+            }
+
+            HStack(spacing: 6) {
+                TextField("1", text: $item.quantity)
+                    .keyboardType(.decimalPad)
+                    .multilineTextAlignment(.trailing)
+                    .modifier(InlineFieldStyle(width: 56))
+                    .accessibilityLabel("数量")
+                Text(item.unit)
+                Text("×")
+                    .foregroundStyle(KitchenTheme.textTertiary)
+                Text("€")
+                TextField("0", value: $item.unitPrice, format: .number)
+                    .keyboardType(.decimalPad)
+                    .multilineTextAlignment(.trailing)
+                    .modifier(InlineFieldStyle(width: 72))
+                    .accessibilityLabel("单价")
+                Spacer(minLength: 0)
+            }
+            .font(.subheadline.monospacedDigit())
+            .foregroundStyle(KitchenTheme.textSecondary)
+        }
+        .padding(.vertical, KitchenTheme.Spacing.xs)
+    }
+}
+
+struct InlineFieldStyle: ViewModifier {
+    let width: CGFloat
+
+    func body(content: Content) -> some View {
+        content
+            .foregroundStyle(KitchenTheme.textPrimary)
+            .padding(.horizontal, KitchenTheme.Spacing.sm)
+            .padding(.vertical, 6)
+            .frame(width: width)
+            .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+}
+
+// MARK: - Edit Shopping Item Sheet
+
+/// Adding is a typed line on the page; this sheet corrects what the line guessed.
+private struct EditShoppingItemSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Binding var form: ShoppingItemForm
     let shopDays: [String]
-    let onAdd: () -> Void
+    let onSave: () -> Void
+
+    private var canSave: Bool {
+        !form.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     var body: some View {
         NavigationStack {
             Form {
-                Section("基本信息") {
-                    TextField("名称", text: $form.name)
-                        .onChange(of: form.name) { _, newValue in
-                            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
-                            guard trimmed.count >= 2 else { return }
-                            form.category = KitchenData.categoryGuess(for: trimmed)
-                            form.unit = KitchenData.unitGuess(for: trimmed, category: form.category)
-                        }
-                    HStack {
-                        TextField("数量", text: $form.quantity)
+                Section {
+                    LabeledContent("名称") {
+                        TextField("名称", text: $form.name)
+                            .multilineTextAlignment(.trailing)
+                    }
+                    LabeledContent("数量") {
+                        TextField("1", text: $form.quantity)
                             .keyboardType(.decimalPad)
-                        Picker("单位", selection: $form.unit) {
-                            ForEach(KitchenData.units, id: \.self) { unit in
-                                Text(unit).tag(unit)
-                            }
-                        }
-                        .pickerStyle(.menu)
+                            .multilineTextAlignment(.trailing)
+                    }
+                    Picker("单位", selection: $form.unit) {
+                        ForEach(KitchenData.unitOptions(including: form.unit), id: \.self) { Text($0).tag($0) }
                     }
                     Picker("分类", selection: $form.category) {
-                        ForEach(KitchenData.categories, id: \.self) { category in
-                            Text(category).tag(category)
-                        }
-                    }
-                }
-
-                Section("其他") {
-                    TextField("参考单价 (€)", text: $form.estimatedUnitPrice)
-                        .keyboardType(.decimalPad)
-                    Picker("分配到购物日", selection: $form.day) {
-                        Text("不指定").tag("")
-                        ForEach(shopDays, id: \.self) { day in
-                            Text(day).tag(day)
-                        }
+                        ForEach(KitchenData.categoryOptions(including: form.category), id: \.self) { Text($0).tag($0) }
                     }
                 }
 
                 Section {
-                    Button("添加到清单") { onAdd() }
-                        .fontWeight(.semibold)
-                        .disabled(form.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    LabeledContent("单价") {
+                        HStack(spacing: KitchenTheme.Spacing.xs) {
+                            TextField("自动估算", text: $form.estimatedUnitPrice)
+                                .keyboardType(.decimalPad)
+                                .multilineTextAlignment(.trailing)
+                            Text("€/\(form.unit)")
+                                .foregroundStyle(KitchenTheme.textSecondary)
+                        }
+                    }
+                    Picker("购物日", selection: $form.day) {
+                        Text("未分配").tag("")
+                        ForEach(shopDays, id: \.self) { day in
+                            Text(DateHelper.relativeLabel(forKey: day)).tag(day)
+                        }
+                    }
                 }
             }
-            .navigationTitle("手动添加")
+            .navigationTitle("编辑")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") { onSave() }
+                        .disabled(!canSave)
                 }
             }
         }

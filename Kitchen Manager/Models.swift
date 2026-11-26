@@ -1,37 +1,34 @@
 import SwiftUI
 
 enum AppTab: Int, CaseIterable, Identifiable {
-    case home
+    case chat
+    case kitchen
+
+    var id: Int { rawValue }
+
+    var title: String { self == .chat ? "灶王爷" : "厨房" }
+    var symbolName: String { self == .chat ? "bubble.left.and.bubble.right" : "refrigerator" }
+}
+
+enum KitchenRoute: String, CaseIterable, Identifiable, Hashable, Codable {
     case mealPlan
     case shopping
     case inventory
     case budget
 
-    var id: Int { rawValue }
+    var id: String { rawValue }
 
     var title: String {
         switch self {
-        case .home: return "首页"
-        case .mealPlan: return "菜单"
-        case .shopping: return "购物清单"
-        case .inventory: return "库存管理"
-        case .budget: return "厨房成本"
-        }
-    }
-
-    var shortTitle: String {
-        switch self {
-        case .home: return "首页"
         case .mealPlan: return "菜单"
         case .shopping: return "购物"
         case .inventory: return "库存"
-        case .budget: return "成本"
+        case .budget: return "账本"
         }
     }
 
     var symbolName: String {
         switch self {
-        case .home: return "house"
         case .mealPlan: return "menucard"
         case .shopping: return "cart"
         case .inventory: return "archivebox"
@@ -121,6 +118,13 @@ struct ShoppingState: Codable {
         fixedShopWeekdays = try container.decodeIfPresent(Set<Int>.self, forKey: .fixedShopWeekdays) ?? []
     }
 
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(shopDays, forKey: .shopDays)
+        try container.encode(items, forKey: .items)
+        try container.encode(fixedShopWeekdays.sorted(), forKey: .fixedShopWeekdays)
+    }
+
     /// Group every saved item independently of the shopping schedule.
     func itemGroups(category: String = "全部") -> [ShoppingDayGroup] {
         let visible = items.filter { category == "全部" || $0.category == category }
@@ -155,8 +159,9 @@ struct ShoppingDayGroup: Identifiable {
     func title(today: String = DateHelper.todayKey) -> String {
         if day.isEmpty { return "未分配" }
         if day == today { return "今天" }
-        if day < today && items.contains(where: { !$0.isChecked }) { return "逾期 · \(day)" }
-        return day
+        let label = DateHelper.shortLabel(forKey: day)
+        if day < today && items.contains(where: { !$0.isChecked }) { return "逾期 · \(label)" }
+        return label
     }
 }
 
@@ -452,6 +457,7 @@ struct AIRecipeResult {
     let dish: String
     let ingredients: [RecipeIngredient]
     let tips: String
+    let source: AgentRecipeSource
 
     var missingIngredients: [RecipeIngredient] {
         ingredients.filter(\.needToBuy)
@@ -467,6 +473,7 @@ struct AISuggestion: Identifiable {
     let dish: String
     let ingredients: [RecipeIngredient]
     let reason: String
+    let source: AgentRecipeSource
 
     var missingIngredients: [RecipeIngredient] {
         ingredients.filter(\.needToBuy)
@@ -546,12 +553,6 @@ struct InventoryForm {
     var threshold = ""
     var expiryDate: Date?
     var freshnessDays = ""
-}
-
-struct BudgetEntryForm {
-    var amount = ""
-    var note = ""
-    var category = "买菜"
 }
 
 extension ShoppingItem {

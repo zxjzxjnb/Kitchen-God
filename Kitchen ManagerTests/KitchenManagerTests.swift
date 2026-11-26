@@ -120,10 +120,47 @@ final class KitchenManagerTests: XCTestCase {
 
         XCTAssertTrue(store.completeMeal(dateKey: dateKey, slot: .dinner))
         XCTAssertEqual(store.inventoryItems.first?.quantity, "1.5")
-        XCTAssertEqual(store.mealPlans[dateKey]?[.dinner], "✅ 番茄炒蛋")
+        XCTAssertEqual(store.mealPlans[dateKey]?[.dinner], "番茄炒蛋")
+        XCTAssertTrue(store.isMealCompleted(dateKey: dateKey, slot: .dinner))
 
         XCTAssertFalse(store.completeMeal(dateKey: dateKey, slot: .dinner))
         XCTAssertEqual(store.inventoryItems.first?.quantity, "1.5")
+    }
+
+    func testUndoCompletedMealRestoresInventory() {
+        let store = KitchenStore(inMemory: true)
+        let dateKey = DateHelper.todayKey
+        store.inventoryItems = [
+            InventoryItem(name: "番茄", quantity: "2", unit: "个", category: "蔬菜", unitPrice: 0.8,
+                          threshold: nil, expiryDate: nil, freshnessDays: 0, addedDate: dateKey, usageSuggestion: "")
+        ]
+        store.mealPlans = [dateKey: [.dinner: "番茄炒蛋"]]
+        store.mealIngredients = [dateKey: [.dinner: [MealIngredient(name: "番茄", quantity: 0.5, unit: "个")]]]
+
+        store.completeMeal(dateKey: dateKey, slot: .dinner)
+        store.undoCompleteMeal(dateKey: dateKey, slot: .dinner)
+
+        XCTAssertFalse(store.isMealCompleted(dateKey: dateKey, slot: .dinner))
+        XCTAssertEqual(store.inventoryItems.first?.quantity, "2")
+    }
+
+    func testLegacyCompletionPrefixMigratesToFlag() {
+        let migrated = KitchenStore.migrateLegacyCompletionMarks(
+            ["2026-11-02": [.lunch: "✅ 番茄炒蛋", .dinner: "菌菇汤"]],
+            completed: [:]
+        )
+        XCTAssertEqual(migrated.plans["2026-11-02"]?[.lunch], "番茄炒蛋")
+        XCTAssertEqual(migrated.plans["2026-11-02"]?[.dinner], "菌菇汤")
+        XCTAssertEqual(migrated.completed["2026-11-02"], [.lunch])
+    }
+
+    func testEditingMealClearsCompletion() {
+        let store = KitchenStore(inMemory: true)
+        let dateKey = DateHelper.todayKey
+        store.mealPlans = [dateKey: [.lunch: "面条"]]
+        store.completeMeal(dateKey: dateKey, slot: .lunch)
+        store.updateMeal("饺子", dateKey: dateKey, slot: .lunch)
+        XCTAssertFalse(store.isMealCompleted(dateKey: dateKey, slot: .lunch))
     }
 
     func testShoppingGroupsKeepRemovedAndOutOfWeekDates() {
@@ -139,7 +176,7 @@ final class KitchenManagerTests: XCTestCase {
         state.shopDays.removeAll()
         state.fixedShopWeekdays.removeAll()
         XCTAssertEqual(state.itemGroups().flatMap(\.items).map(\.id), [old.id, future.id, unassigned.id])
-        XCTAssertEqual(state.itemGroups().first?.title(today: "2026-11-02"), "逾期 · 2026-10-31")
+        XCTAssertEqual(state.itemGroups().first?.title(today: "2026-11-02"), "逾期 · 10/31 周六")
     }
 
     func testShoppingGroupsRespectCategoryWithoutDroppingCheckedRows() {

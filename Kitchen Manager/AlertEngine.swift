@@ -40,8 +40,8 @@ enum AlertEngine {
                 detail: "", sortRank: issue.rank
             )
         }
-        let status = item.expiryDate.map {
-            InventoryStatusInfo(text: "到期 \($0)", color: KitchenTheme.textSecondary, level: .normal)
+        let status = item.expiryDate.flatMap(DateHelper.date(from:)).map {
+            InventoryStatusInfo(text: "\(DateHelper.monthDayString($0)) 到期", color: KitchenTheme.textSecondary, level: .normal)
         }
         return InventoryItemInsight(status: status, focus: nil, detail: "", sortRank: 200)
     }

@@ -1,267 +1,298 @@
 import SwiftUI
 
+/// The kitchen overview lives inside ContentView's kitchen navigation stack.
+/// It reads top-down as the daily loop: the next meal, food that needs using,
+/// then the four working pages with their current state.
 struct HomePage: View {
     @Environment(KitchenStore.self) private var store
-    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.askAgent) private var askAgent
     @State private var showingSettings = false
-    @State private var showingAssistant = false
     @State private var editingCell: MealCellEditingState?
-    let switchTab: (AppTab) -> Void
+    @State private var viewingMeal: KitchenBrief.MealTarget?
 
-    private let mealSlots: [MealSlot] = [.breakfast, .lunch, .dinner]
-    private var todayMeals: [MealSlot: String] { store.mealPlans[DateHelper.todayKey] ?? [:] }
-    private var projectedBudgetRemaining: Double { store.projectedBudgetRemaining }
+    private var todayKey: String { DateHelper.todayKey }
+    private var todayMeals: [MealSlot: String] { store.mealPlans[todayKey] ?? [:] }
+    private var attention: [KitchenBrief.AttentionItem] { KitchenBrief.attentionItems(store: store) }
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    VStack(alignment: .leading, spacing: 12) {
-                        HStack {
-                            Text("今日安排")
-                                .font(.headline)
-                            Spacer()
-                            Button { switchTab(.mealPlan) } label: {
-                                Text("菜单")
-                                    .font(.caption.weight(.medium))
-                                    .frame(minHeight: 44)
-                            }
-                        }
+        ScrollView {
+            VStack(alignment: .leading, spacing: KitchenTheme.Spacing.lg) {
+                kitchenHeader
+                todayCard
 
-                        VStack(spacing: 8) {
-                            ForEach(mealSlots) { slot in
-                                HomeMealRow(
-                                    slot: slot,
-                                    meal: todayMeals[slot],
-                                    onEdit: { editingCell = MealCellEditingState(dateKey: DateHelper.todayKey, mealSlot: slot, value: todayMeals[slot] ?? "") },
-                                    onComplete: {
-                                        let deducted = store.completeMeal(dateKey: DateHelper.todayKey, slot: slot)
-                                        store.showToast(
-                                            deducted ? "好,这顿\(slot.title)吃完了,库存也更新了。" : "这顿\(slot.title)记下了；没有可扣减的库存。",
-                                            kind: deducted ? .success : .warning
-                                        )
-                                    }
-                                )
-                            }
-                        }
-
-                        Divider()
-
-                        HomeHydrationRow(
-                            amountML: store.todayHydrationAmountML,
-                            goalML: store.dailyWaterGoalML,
-                            onAddWater: {
-                                store.addHydration(amountML: 250, drinkName: "水")
-                            }
-                        )
-                    }
-                    .cardStyle()
-                    .padding(.horizontal)
-
-                    LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: typeSize.isAccessibilitySize ? 1 : 3), spacing: 10) {
-                        HomeMetricPill(
-                            title: "提醒",
-                            value: "\(store.alertCount)",
-                            symbol: store.alertCount == 0 ? "checkmark.seal.fill" : "exclamationmark.triangle.fill",
-                            accent: store.alertCount == 0 ? KitchenTheme.success : KitchenTheme.warning
-                        ) {
-                            switchTab(.inventory)
-                        }
-
-                        HomeMetricPill(
-                            title: "待购",
-                            value: "\(store.pendingShoppingCount)",
-                            symbol: "cart.fill",
-                            accent: KitchenTheme.brandCrimson
-                        ) {
-                            switchTab(.shopping)
-                        }
-
-                        HomeMetricPill(
-                            title: projectedBudgetRemaining >= 0 ? "预计可用" : "预计超支",
-                            value: projectedBudgetRemaining >= 0 ? projectedBudgetRemaining.currencyText : abs(projectedBudgetRemaining).currencyText,
-                            symbol: projectedBudgetRemaining >= 0 ? "banknote.fill" : "exclamationmark.triangle.fill",
-                            accent: projectedBudgetRemaining >= 0 ? KitchenTheme.brandGold : KitchenTheme.danger
-                        ) {
-                            switchTab(.budget)
-                        }
-                    }
-                    .padding(.horizontal)
-
-                    AssistantEntryButton { showingAssistant = true }
-                        .padding(.horizontal)
+                if !attention.isEmpty {
+                    attentionCard
                 }
-                .padding(.vertical, 8)
-            }
-            .background(KitchenTheme.background)
-            .navigationTitle("今天 \(DateHelper.monthDayString(Date()))")
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button { showingSettings = true } label: { Image(systemName: "gearshape") }
-                        .accessibilityLabel("设置")
+
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: KitchenTheme.Spacing.md) {
+                    ForEach(KitchenRoute.allCases) { route in
+                        NavigationLink(value: route) {
+                            destinationTile(route)
+                        }
+                        .buttonStyle(KitchenPressStyle())
+                    }
                 }
             }
-            .sheet(isPresented: $showingSettings) { SettingsSheet() }
-            .sheet(isPresented: $showingAssistant) { ChefSheet(dateKey: DateHelper.todayKey) }
-            .sheet(item: $editingCell) { cell in PlannedMealEditor(state: cell) }
+            .frame(maxWidth: 640)
+            .padding(KitchenTheme.Spacing.lg)
+            .frame(maxWidth: .infinity)
+        }
+        .background(KitchenTheme.background)
+        .navigationTitle("厨房")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.hidden, for: .navigationBar)
+        .sheet(isPresented: $showingSettings) { SettingsSheet() }
+        .sheet(item: $editingCell) { cell in PlannedMealEditor(state: cell) }
+        .sheet(item: $viewingMeal) { target in MealDetailSheet(target: target) }
+    }
+
+    private var kitchenHeader: some View {
+        let count = KitchenBrief.mainSlots.filter { !(todayMeals[$0] ?? "").isEmpty }.count
+        return VStack(alignment: .leading, spacing: 12) {
+            AlmanacHeading(title: "我的厨房") {
+                Button { showingSettings = true } label: { AlmanacControl(symbol: "gearshape") }
+                    .accessibilityLabel("设置")
+            }
+            HStack(spacing: 0) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(DateHelper.shortLabel(forKey: todayKey))
+                        .font(.caption.weight(.medium))
+                    Text("今日已安排")
+                        .font(.subheadline.weight(.semibold))
+                    HStack(alignment: .lastTextBaseline, spacing: 4) {
+                        Text("\(count)").font(.system(size: 52, weight: .medium, design: .serif))
+                        Text("/ 3 餐").font(.headline)
+                    }
+                    .accessibilityElement(children: .combine)
+                }
+                .foregroundStyle(Color(red: 1, green: 0.95, blue: 0.79))
+                .padding(16)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                KitchenPrint(asset: "MarketPrint")
+                    .aspectRatio(1.28, contentMode: .fit)
+                    .frame(maxWidth: 206)
+            }
+            .background(Color(red: 0.09, green: 0.23, blue: 0.16))
+            .clipShape(RoundedRectangle(cornerRadius: 7))
         }
     }
-}
 
-private struct HomeMetricPill: View {
-    let title: String
-    let value: String
-    let symbol: String
-    let accent: Color
-    let action: () -> Void
+    // MARK: - Today
 
-    var body: some View {
-        Button(action: action) {
-            VStack(alignment: .leading, spacing: 8) {
-                Image(systemName: symbol)
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(accent)
-                    .frame(width: 26, height: 26)
-                    .background(accent.opacity(0.12), in: Circle())
+    private var todayCard: some View {
+        let focus = KitchenBrief.focusSlot(store: store)
+        return VStack(alignment: .leading, spacing: KitchenTheme.Spacing.md) {
+            Text("今日餐桌")
+                .font(KitchenType.title(22, relativeTo: .title2))
+                .padding(.horizontal, KitchenTheme.Spacing.xs)
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title)
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(KitchenTheme.textSecondary)
-
-                    Text(value)
-                        .font(.subheadline.weight(.bold).monospacedDigit())
-                        .foregroundStyle(KitchenTheme.textPrimary)
+            VStack(spacing: KitchenTheme.Spacing.xs) {
+                ForEach(KitchenBrief.mainSlots) { slot in
+                    let target = KitchenBrief.MealTarget(dateKey: todayKey, slot: slot)
+                    let isFocused = slot == focus
+                    MealSlotRow(
+                        slot: slot,
+                        dish: todayMeals[slot],
+                        isCompleted: store.isMealCompleted(dateKey: todayKey, slot: slot),
+                        canComplete: true,
+                        isFocused: isFocused,
+                        note: isFocused ? KitchenBrief.missingNote(for: target, store: store) : nil,
+                        onAsk: isFocused ? { askAgent(KitchenBrief.mealQuestion(for: target)) } : nil,
+                        onEdit: { open(target) },
+                        onToggleComplete: { store.toggleMealCompletion(dateKey: todayKey, slot: slot) }
+                    )
                 }
+                Divider()
+                    .padding(.vertical, KitchenTheme.Spacing.sm)
+                HydrationRow(
+                    amountML: store.todayHydrationAmountML,
+                    goalML: store.dailyWaterGoalML,
+                    onAddWater: { store.addHydration(amountML: 250, drinkName: "水") }
+                )
             }
-            .padding(12)
-            .frame(maxWidth: .infinity, minHeight: 88, alignment: .leading)
-            .background(
-                KitchenTheme.surfaceElevated,
-                in: RoundedRectangle(cornerRadius: KitchenTheme.Radius.md, style: .continuous)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: KitchenTheme.Radius.md, style: .continuous)
-                    .strokeBorder(KitchenTheme.separator.opacity(0.45), lineWidth: 0.5)
+            .cardStyle()
+        }
+    }
+
+    /// A meal with a recipe opens the recipe; a bare name opens the name editor.
+    private func open(_ target: KitchenBrief.MealTarget) {
+        if KitchenBrief.hasRecipe(target, store: store) {
+            viewingMeal = target
+        } else {
+            editingCell = MealCellEditingState(
+                dateKey: target.dateKey,
+                mealSlot: target.slot,
+                value: KitchenBrief.plannedDish(target, store: store) ?? ""
             )
         }
-        .buttonStyle(KitchenPressStyle())
-    }
-}
-
-private struct HomeMealRow: View {
-    let slot: MealSlot
-    let meal: String?
-    let onEdit: () -> Void
-    let onComplete: () -> Void
-
-    private var trimmedMeal: String {
-        meal?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     }
 
-    private var isDone: Bool {
-        trimmedMeal.hasPrefix("✅")
-    }
+    // MARK: - Attention
 
-    private var displayName: String {
-        isDone ? String(trimmedMeal.dropFirst(2)) : trimmedMeal
-    }
-
-    var body: some View {
-        HStack(spacing: 10) {
-            Button {
-                if trimmedMeal.isEmpty {
-                    onEdit()
-                } else if !isDone {
-                    onComplete()
-                }
-            } label: {
-                Image(systemName: trimmedMeal.isEmpty ? "plus.circle" : (isDone ? "checkmark.circle.fill" : "circle"))
-                    .font(.system(size: 22))
-                    .foregroundStyle(isDone ? KitchenTheme.brandGold : KitchenTheme.brandForeground)
-                    .frame(width: 44, height: 44)
-            }
-            .buttonStyle(.plain)
-            .disabled(isDone)
-            .accessibilityLabel(trimmedMeal.isEmpty ? "安排\(slot.title)" : "完成\(slot.title)")
-            .accessibilityValue(isDone ? "已完成" : "")
-
-            Button(action: onEdit) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(slot.title)
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(KitchenTheme.textSecondary)
-
-                        Text(displayName.isEmpty ? "待安排" : displayName)
-                            .font(.subheadline)
-                            .strikethrough(isDone)
-                            .foregroundStyle(displayName.isEmpty ? KitchenTheme.textTertiary : (isDone ? KitchenTheme.textSecondary : KitchenTheme.textPrimary))
-                            .fixedSize(horizontal: false, vertical: true)
+    private var attentionCard: some View {
+        VStack(alignment: .leading, spacing: KitchenTheme.Spacing.md) {
+            Text("食材提醒")
+                .font(KitchenType.title(20, relativeTo: .headline))
+            NavigationLink(value: KitchenRoute.inventory) {
+                HStack(alignment: .center, spacing: KitchenTheme.Spacing.sm) {
+                    FlowLayout(spacing: KitchenTheme.Spacing.sm) {
+                        ForEach(attention.prefix(4)) { entry in
+                            HStack(spacing: KitchenTheme.Spacing.xs) {
+                                Text(entry.item.name)
+                                    .foregroundStyle(KitchenTheme.textPrimary)
+                                Text(entry.status.text)
+                                    .foregroundStyle(entry.status.color)
+                            }
+                            .attentionChip()
+                        }
+                        if attention.count > 4 {
+                            Text("+\(attention.count - 4)")
+                                .foregroundStyle(KitchenTheme.textSecondary)
+                                .attentionChip()
+                        }
                     }
-
-                    Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(KitchenTheme.textTertiary)
+                        .accessibilityHidden(true)
                 }
+                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("编辑\(slot.title)，\(displayName.isEmpty ? "未安排" : displayName)")
+            .buttonStyle(KitchenPressStyle())
+            .accessibilityElement(children: .combine)
+            .accessibilityHint("打开库存")
+
+            if let question = KitchenBrief.useSoonQuestion(store: store) {
+                AssistantEntryButton(title: "问灶王爷怎么用掉", isInline: true) { askAgent(question) }
+            }
         }
-        .padding(.vertical, 2)
+        .cardStyle()
+    }
+
+    // MARK: - Destinations
+
+    private func destinationTile(_ route: KitchenRoute) -> some View {
+        VStack(alignment: .leading, spacing: KitchenTheme.Spacing.sm) {
+            HStack(spacing: KitchenTheme.Spacing.sm) {
+                Image(systemName: route.symbolName)
+                    .foregroundStyle(KitchenTheme.brandForeground)
+                    .frame(width: 24, alignment: .leading)
+                    .accessibilityHidden(true)
+                Text(route.title)
+                    .font(.headline)
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(KitchenTheme.textTertiary)
+                    .accessibilityHidden(true)
+            }
+
+            tileContent(route)
+            Spacer(minLength: 0)
+        }
+        .foregroundStyle(KitchenTheme.textPrimary)
+        .frame(maxWidth: .infinity, minHeight: 78, alignment: .topLeading)
+        .cardStyle()
+        .accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder
+    private func tileContent(_ route: KitchenRoute) -> some View {
+        switch route {
+        case .mealPlan:
+            let tomorrow = tomorrowDishes
+            tileLine(tomorrow.isEmpty ? "明天还没安排" : "明天 · " + tomorrow.joined(separator: "、"),
+                     style: tomorrow.isEmpty ? KitchenTheme.textTertiary : KitchenTheme.textSecondary, lines: 2)
+        case .shopping:
+            let pending = store.shoppingState.items.filter { !$0.isChecked }
+            if pending.isEmpty {
+                tileLine("没有要买的", style: KitchenTheme.textTertiary)
+            } else {
+                tileFigure("\(pending.count) 项 · \(pending.reduce(0) { $0 + $1.estimatedTotalCost }.currencyText)")
+                tileLine(pending.map(\.name).joined(separator: "、"))
+            }
+        case .inventory:
+            let restock = KitchenBrief.restockCandidates(store: store).map(\.name)
+            tileFigure("\(store.inventoryItems.count) 样")
+            if !restock.isEmpty {
+                tileLine(restock.prefix(2).joined(separator: "、") + "该补了", style: KitchenTheme.warning)
+            }
+        case .budget:
+            let remaining = store.projectedBudgetRemaining
+            let budget = max(store.budgetState.monthlyBudget, 1)
+            tileFigure("\(remaining >= 0 ? "可用" : "超支") \(abs(remaining).currencyText)",
+                       style: remaining >= 0 ? KitchenTheme.textPrimary : KitchenTheme.danger)
+            ProgressView(value: min(max((budget - remaining) / budget, 0), 1))
+                .tint(remaining >= 0 ? KitchenTheme.brandForeground : KitchenTheme.danger)
+                .accessibilityHidden(true)
+        }
+    }
+
+    private var tomorrowDishes: [String] {
+        let key = DateHelper.key(for: Calendar.current.date(byAdding: .day, value: 1, to: Date()) ?? Date())
+        return KitchenBrief.mainSlots.compactMap {
+            KitchenBrief.plannedDish(KitchenBrief.MealTarget(dateKey: key, slot: $0), store: store)
+        }
+    }
+
+    private func tileFigure(_ text: String, style: Color = KitchenTheme.textPrimary) -> some View {
+        Text(text)
+            .font(.subheadline.weight(.medium).monospacedDigit())
+            .foregroundStyle(style)
+            .lineLimit(1)
+            .minimumScaleFactor(0.85)
+    }
+
+    private func tileLine(_ text: String, style: Color = KitchenTheme.textSecondary, lines: Int = 1) -> some View {
+        Text(text)
+            .font(.subheadline)
+            .foregroundStyle(style)
+            .lineLimit(lines)
+            .multilineTextAlignment(.leading)
     }
 }
 
-private struct HomeHydrationRow: View {
-    @Environment(\.dynamicTypeSize) private var typeSize
+private extension View {
+    func attentionChip() -> some View {
+        font(.subheadline.weight(.medium))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(Color(.tertiarySystemFill), in: Capsule())
+    }
+}
+
+private struct HydrationRow: View {
     let amountML: Int
     let goalML: Int
     let onAddWater: () -> Void
 
-    private var safeGoalML: Int { max(goalML, 1) }
-    private var progress: Double { min(Double(amountML) / Double(safeGoalML), 1) }
+    private var progress: Double { min(Double(amountML) / Double(max(goalML, 1)), 1) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if typeSize.isAccessibilitySize {
-                hydrationAmount
-                addWaterButton
-            } else {
-                HStack(spacing: 10) {
-                    hydrationAmount
-                    Spacer()
-                    addWaterButton
-                }
-            }
-            ProgressView(value: progress).tint(KitchenTheme.brandForeground)
-        }
-        .padding(.vertical, 2)
-    }
-
-    private var hydrationAmount: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: KitchenTheme.Spacing.md) {
             Image(systemName: "drop.fill")
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(.blue)
-                .frame(width: 30, height: 30)
-                .background(Color.blue.opacity(0.10), in: Circle())
+                .foregroundStyle(KitchenTheme.brandForeground)
+                .frame(width: 28)
                 .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("饮水").font(.subheadline.weight(.semibold))
-                Text("\(amountML) / \(safeGoalML) ml")
-                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-    }
 
-    private var addWaterButton: some View {
-        Button("+250ml", action: onAddWater)
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(KitchenTheme.brandForeground)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(KitchenTheme.brandCrimson.opacity(0.08), in: Capsule())
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
-            .accessibilityLabel("记录饮水 250 毫升")
+            VStack(alignment: .leading, spacing: 6) {
+                Text("\(amountML) / \(goalML) ml")
+                    .font(.subheadline.monospacedDigit())
+                    .foregroundStyle(KitchenTheme.textSecondary)
+                ProgressView(value: progress)
+                    .tint(KitchenTheme.brandForeground)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("饮水 \(amountML) 毫升，目标 \(goalML) 毫升")
+
+            Button("+250ml", action: onAddWater)
+                .font(.subheadline.weight(.semibold))
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
+                .tint(KitchenTheme.brandForeground)
+                .accessibilityLabel("记录饮水 250 毫升")
+        }
+        .frame(minHeight: 44)
     }
 }

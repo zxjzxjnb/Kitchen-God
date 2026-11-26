@@ -9,13 +9,13 @@ enum KitchenData {
     static func categoryGuess(for name: String) -> String {
         let normalized = normalizedIngredientName(name)
 
-        if ["番茄", "西红柿", "青菜", "生菜", "菠菜", "芦笋", "洋葱", "土豆", "柠檬", "牛油果", "黄瓜", "胡萝卜", "西兰花", "蘑菇", "菌菇", "蒜", "姜", "葱", "辣椒"].contains(where: { normalized.contains($0) }) {
+        if ["番茄", "西红柿", "青菜", "生菜", "菠菜", "芦笋", "洋葱", "土豆", "柠檬", "牛油果", "黄瓜", "胡萝卜", "西兰花", "蘑菇", "菌菇", "香菇", "蒜", "姜", "葱", "辣椒", "青椒", "彩椒", "茄子", "韭菜", "西葫芦", "白菜", "包菜", "卷心菜", "玉米"].contains(where: { normalized.contains($0) }) {
             return "蔬菜"
         }
-        if ["牛腩", "鸡胸肉", "猪肉", "牛肉", "鸡腿", "鸡翅", "肉末", "培根"].contains(where: { normalized.contains($0) }) {
+        if ["牛腩", "鸡胸肉", "猪肉", "牛肉", "鸡腿", "鸡翅", "肉末", "培根", "排骨", "五花肉", "里脊", "鸡肉"].contains(where: { normalized.contains($0) }) {
             return "肉类"
         }
-        if ["三文鱼", "虾仁", "虾", "鱼片", "带鱼", "鱿鱼", "贝类"].contains(where: { normalized.contains($0) }) {
+        if ["三文鱼", "虾仁", "虾", "鱼片", "带鱼", "鱿鱼", "贝类", "鲈鱼", "鱼"].contains(where: { normalized.contains($0) }) {
             return "海鲜"
         }
         if ["牛奶", "鸡蛋", "豆腐", "酸奶", "奶酪", "黄油"].contains(where: { normalized.contains($0) }) {
@@ -42,13 +42,14 @@ enum KitchenData {
         if ["鸡蛋", "蛋"].contains(where: { n.contains($0) }) { return "个" }
         if ["牛奶", "酸奶", "豆腐"].contains(where: { n.contains($0) }) { return "盒" }
         if ["奶酪", "黄油"].contains(where: { n.contains($0) }) { return "块" }
+        if n.contains("玉米") { return "根" }
         if ["米", "面条", "意面", "挂面", "燕麦"].contains(where: { n.contains($0) }) { return "袋" }
         if ["吐司", "馒头", "面包"].contains(where: { n.contains($0) }) { return "袋" }
         if ["可乐", "果汁", "气泡水", "咖啡"].contains(where: { n.contains($0) }) { return "瓶" }
         if ["茶"].contains(where: { n.contains($0) }) { return "盒" }
         if ["番茄", "土豆", "洋葱", "柠檬", "牛油果", "苹果", "橙"].contains(where: { n.contains($0) }) { return "个" }
-        if ["葱", "芦笋", "胡萝卜", "黄瓜"].contains(where: { n.contains($0) }) { return "根" }
-        if ["青菜", "菠菜", "生菜"].contains(where: { n.contains($0) }) { return "束" }
+        if ["葱", "芦笋", "胡萝卜", "黄瓜", "茄子", "西葫芦"].contains(where: { n.contains($0) }) { return "根" }
+        if ["青菜", "菠菜", "生菜", "韭菜"].contains(where: { n.contains($0) }) { return "束" }
         if ["蘑菇", "菌菇", "蒜", "姜", "辣椒"].contains(where: { n.contains($0) }) { return "个" }
         if ["虾仁", "鱼片", "鸡胸肉", "牛腩", "猪肉", "培根", "三文鱼"].contains(where: { n.contains($0) }) { return "份" }
         // Category-based fallback
@@ -65,7 +66,52 @@ enum KitchenData {
         }
     }
 
-    static func normalizedIngredientName(_ name: String) -> String {
+    /// How much one tap on an inventory stepper changes: weights and volumes move in useful chunks.
+    static func quantityStep(for unit: String) -> Double {
+        switch unit.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "克", "g", "毫升", "ml": return 50
+        case "斤", "公斤", "千克", "kg", "升", "l": return 0.5
+        default: return 1
+        }
+    }
+
+    /// Picker choices that keep a stored unit the standard list lacks (a model's "块", a typed "L").
+    static func unitOptions(including unit: String) -> [String] {
+        unit.isEmpty || units.contains(unit) ? units : units + [unit]
+    }
+
+    static func categoryOptions(including category: String) -> [String] {
+        category.isEmpty || categories.contains(category) ? categories : categories + [category]
+    }
+
+    /// The amount to buy when restocking without a recipe to size it.
+    static func restockQuantity(for unit: String) -> Double {
+        quantityStep(for: unit) == 50 ? 500 : 1
+    }
+
+    struct ShoppingEntry: Equatable {
+        var name: String
+        var quantity: String
+        var unit: String
+    }
+
+    /// Reads a typed line such as "鸡蛋 12个" or "牛奶 2"; a bare name buys one of its usual unit.
+    static func parseShoppingEntry(_ text: String) -> ShoppingEntry? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let match = trimmed.wholeMatch(of: #/(.*?\D)\s*(\d+(?:\.\d+)?)\s*(\p{L}*)/#),
+           let quantity = Double(String(match.2)), quantity > 0 {
+            let name = String(match.1).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !name.isEmpty {
+                let unit = String(match.3)
+                return ShoppingEntry(name: name, quantity: quantity.cleanString,
+                                     unit: unit.isEmpty ? unitGuess(for: name) : unit)
+            }
+        }
+        return ShoppingEntry(name: trimmed, quantity: "1", unit: unitGuess(for: trimmed))
+    }
+
+    nonisolated static func normalizedIngredientName(_ name: String) -> String {
         let trimmed = name
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
@@ -79,6 +125,11 @@ enum KitchenData {
         return cleanupTokens.reduce(punctuationStripped) { partial, token in
             partial.replacingOccurrences(of: token, with: "")
         }
+    }
+
+    static func isSameTrackedIngredient(_ lhs: String, _ rhs: String) -> Bool {
+        let left = normalizedIngredientName(lhs)
+        return !left.isEmpty && left == normalizedIngredientName(rhs)
     }
 
     static func isLikelySameIngredient(_ lhs: String, _ rhs: String) -> Bool {
@@ -175,6 +226,32 @@ enum DateHelper {
 
     nonisolated static func monthDayString(_ date: Date) -> String {
         formatter(for: "M/d").string(from: date)
+    }
+
+    /// "11/4" for a `yyyy-MM-dd` key; falls back to the raw key.
+    nonisolated static func shortDate(forKey key: String) -> String {
+        guard let date = date(from: key) else { return key }
+        return monthDayString(date)
+    }
+
+    /// "11/4 周三" for a `yyyy-MM-dd` key; falls back to the raw key.
+    nonisolated static func shortLabel(forKey key: String) -> String {
+        guard let date = date(from: key) else { return key }
+        return "\(monthDayString(date)) \(weekdayName(for: date))"
+    }
+
+    /// "今天", "明天" or "昨天" next to `today`, otherwise "11/4 周三".
+    nonisolated static func relativeLabel(forKey key: String, today: String = todayKey) -> String {
+        guard let target = date(from: key), let reference = date(from: today),
+              let days = Calendar.current.dateComponents([.day], from: reference, to: target).day else {
+            return shortLabel(forKey: key)
+        }
+        switch days {
+        case 0: return "今天"
+        case 1: return "明天"
+        case -1: return "昨天"
+        default: return shortLabel(forKey: key)
+        }
     }
 
     nonisolated static func weekdayName(for date: Date) -> String {

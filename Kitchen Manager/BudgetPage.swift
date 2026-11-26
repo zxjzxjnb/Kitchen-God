@@ -3,80 +3,47 @@ import SwiftUI
 struct BudgetPage: View {
     @Environment(KitchenStore.self) private var store
 
-    @State private var form = BudgetEntryForm()
     @State private var selectedMonth = DateHelper.monthKey(for: Date())
     @State private var editingPurchaseRecord: PurchaseRecord?
     @State private var editingTransaction: BudgetTransaction?
     @State private var showingBudgetEditor = false
     @State private var showingExpenseForm = false
-    @State private var expenseDate = Date()
-    @FocusState private var focusedField: Field?
-
-    private enum Field {
-        case amount
-        case note
-    }
 
     private var availableMonths: [String] {
-        let transactionMonths = store.budgetState.transactions.compactMap { tx -> String? in
-            guard let date = DateHelper.date(from: tx.date) else { return nil }
-            return DateHelper.monthKey(for: date)
-        }
-        let wasteMonths = store.budgetState.wasteRecords.compactMap { record -> String? in
-            guard let date = DateHelper.date(from: record.date) else { return nil }
-            return DateHelper.monthKey(for: date)
-        }
-        let purchaseMonths = store.budgetState.purchaseRecords.compactMap { record -> String? in
-            guard let date = DateHelper.date(from: record.date) else { return nil }
-            return DateHelper.monthKey(for: date)
-        }
-        var keys = Array(Set(transactionMonths + wasteMonths + purchaseMonths))
-        let currentMonth = DateHelper.monthKey(for: Date())
-        if !keys.contains(currentMonth) { keys.append(currentMonth) }
+        let dates = store.budgetState.transactions.map(\.date)
+            + store.budgetState.wasteRecords.map(\.date)
+            + store.budgetState.purchaseRecords.map(\.date)
+        var keys = Set(dates.compactMap { DateHelper.date(from: $0).map(DateHelper.monthKey(for:)) })
+        keys.insert(DateHelper.monthKey(for: Date()))
         return keys.sorted(by: >)
     }
 
-    private var currentMonthTransactions: [BudgetTransaction] {
-        store.budgetState.transactions.filter {
-            guard let date = DateHelper.date(from: $0.date) else { return false }
-            return DateHelper.monthKey(for: date) == selectedMonth
-        }
+    private func isInSelectedMonth(_ dateKey: String) -> Bool {
+        guard let date = DateHelper.date(from: dateKey) else { return false }
+        return DateHelper.monthKey(for: date) == selectedMonth
     }
 
     private var currentMonthPurchaseRecords: [PurchaseRecord] {
         store.budgetState.purchaseRecords
-            .filter {
-                guard let date = DateHelper.date(from: $0.date) else { return false }
-                return DateHelper.monthKey(for: date) == selectedMonth
-            }
+            .filter { isInSelectedMonth($0.date) }
             .sorted { ($0.date, $0.id.uuidString) > ($1.date, $1.id.uuidString) }
     }
 
-    private var linkedPurchaseTransactionIDs: Set<UUID> {
-        Set(currentMonthPurchaseRecords.map(\.id))
-    }
-
     private var currentMonthOtherTransactions: [BudgetTransaction] {
-        currentMonthTransactions
-            .filter { !linkedPurchaseTransactionIDs.contains($0.id) }
+        let purchaseIDs = Set(currentMonthPurchaseRecords.map(\.id))
+        return store.budgetState.transactions
+            .filter { isInSelectedMonth($0.date) && !purchaseIDs.contains($0.id) }
             .sorted { ($0.date, $0.id.uuidString) > ($1.date, $1.id.uuidString) }
     }
 
     private var currentMonthWasteRecords: [WasteRecord] {
         store.budgetState.wasteRecords
-            .filter {
-                guard let date = DateHelper.date(from: $0.date) else { return false }
-                return DateHelper.monthKey(for: date) == selectedMonth
-            }
+            .filter { isInSelectedMonth($0.date) }
             .sorted { ($0.date, $0.id.uuidString) > ($1.date, $1.id.uuidString) }
     }
 
     private var currentMonthSpent: Double {
         store.monthSpent(for: selectedMonth)
-    }
-
-    private var currentMonthWaste: Double {
-        currentMonthWasteRecords.reduce(0) { $0 + $1.amount }
     }
 
     private var pendingShoppingEstimate: Double {
@@ -88,357 +55,224 @@ struct BudgetPage: View {
         store.budgetState.monthlyBudget - currentMonthSpent - pendingShoppingEstimate
     }
 
-    private var selectedMonthText: String {
-        let parts = selectedMonth.split(separator: "-")
-        guard parts.count == 2, let month = Int(parts[1]) else { return selectedMonth }
+    private var spentColor: Color {
+        projectedRemaining >= 0 ? KitchenTheme.brandCrimson : KitchenTheme.danger
+    }
+
+    private var pendingColor: Color { spentColor.opacity(0.35) }
+
+    /// The month's budget as one bar: spent, then what the shopping list will cost, then what is left.
+    private var budgetBar: some View {
+        let budget = max(store.budgetState.monthlyBudget, 0)
+        let total = max(budget, currentMonthSpent + pendingShoppingEstimate, 1)
+        return GeometryReader { geometry in
+            HStack(spacing: 2) {
+                if currentMonthSpent > 0 {
+                    spentColor.frame(width: geometry.size.width * currentMonthSpent / total)
+                }
+                if pendingShoppingEstimate > 0 {
+                    pendingColor.frame(width: geometry.size.width * pendingShoppingEstimate / total)
+                }
+                Color(.tertiarySystemFill)
+            }
+        }
+        .frame(height: 8)
+        .clipShape(Capsule())
+        .accessibilityHidden(true)
+    }
+
+    private func legendLabel(_ title: String, color: Color) -> some View {
+        HStack(spacing: KitchenTheme.Spacing.sm) {
+            Circle()
+                .fill(color)
+                .frame(width: 8, height: 8)
+                .accessibilityHidden(true)
+            Text(title)
+        }
+    }
+
+    private func monthText(_ monthKey: String) -> String {
+        let parts = monthKey.split(separator: "-")
+        guard parts.count == 2, let month = Int(parts[1]) else { return monthKey }
         return "\(parts[0])年\(month)月"
     }
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text(projectedRemaining >= 0 ? "预计可用" : "预计超支")
-                            .font(.subheadline).foregroundStyle(.secondary)
-                        Text(abs(projectedRemaining).currencyText)
-                            .font(KitchenType.display.monospacedDigit())
-                            .foregroundStyle(projectedRemaining >= 0 ? KitchenTheme.textPrimary : KitchenTheme.danger)
-                        Divider()
-                        LabeledContent("预算", value: store.budgetState.monthlyBudget.currencyText)
-                        LabeledContent("已支出", value: currentMonthSpent.currencyText)
-                        if pendingShoppingEstimate > 0 {
-                            LabeledContent("待结算", value: pendingShoppingEstimate.currencyText)
-                        }
-                    }
-                    .font(.subheadline)
-                    .cardStyle()
-                    .padding(.horizontal)
-
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Text("采购记录")
-                                .font(.headline)
-                            Spacer()
-                            Text("共 \(currentMonthPurchaseRecords.count) 次")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-
-                        if currentMonthPurchaseRecords.isEmpty {
-                            Text("本月还没有采购记录。")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        } else {
-                            ForEach(currentMonthPurchaseRecords) { record in
-                                PurchaseRecordRow(record: record)
-                                    .contentShape(Rectangle())
-                                    .onTapGesture { editingPurchaseRecord = record }
-                                    .accessibilityElement(children: .combine)
-                                    .accessibilityAddTraits(.isButton)
-                                    .accessibilityAction { editingPurchaseRecord = record }
-                            }
-                        }
-                    }
-                    .cardStyle()
-                    .padding(.horizontal)
-
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Text("其他支出")
-                                .font(.headline)
-                            Spacer()
-                            Text("共 \(currentMonthOtherTransactions.count) 笔")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-
-                        if currentMonthOtherTransactions.isEmpty {
-                            Text("本月暂无其他支出。")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        } else {
-                            ForEach(currentMonthOtherTransactions) { tx in
-                                OtherExpenseRow(transaction: tx)
-                                    .contentShape(Rectangle())
-                                    .onTapGesture { editingTransaction = tx }
-                                    .accessibilityElement(children: .combine)
-                                    .accessibilityAddTraits(.isButton)
-                                    .accessibilityAction { editingTransaction = tx }
-                            }
-                        }
-                    }
-                    .cardStyle()
-                    .padding(.horizontal)
-
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Text("浪费记录")
-                                .font(.headline)
-                            Spacer()
-                            Text("共 \(currentMonthWasteRecords.count) 笔")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-
-                        if currentMonthWasteRecords.isEmpty {
-                            Text("本月暂无浪费记录。")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        } else {
-                            ForEach(currentMonthWasteRecords) { record in
-                                WasteRecordRow(record: record)
-                            }
-                        }
-                    }
-                    .cardStyle()
-                    .padding(.horizontal)
+        List {
+            Section {
+                VStack(alignment: .leading, spacing: KitchenTheme.Spacing.xs) {
+                    Text(projectedRemaining >= 0 ? "预计可用" : "预计超支")
+                        .font(.subheadline)
+                        .foregroundStyle(KitchenTheme.textSecondary)
+                    Text(abs(projectedRemaining).currencyText)
+                        .font(KitchenType.display.monospacedDigit())
+                        .foregroundStyle(projectedRemaining >= 0 ? KitchenTheme.textPrimary : KitchenTheme.danger)
+                    budgetBar
+                        .padding(.top, KitchenTheme.Spacing.sm)
                 }
-                .padding(.vertical, 8)
+                .padding(.vertical, KitchenTheme.Spacing.xs)
+
+                Button { showingBudgetEditor = true } label: {
+                    LabeledContent("预算") {
+                        Text(store.budgetState.monthlyBudget.currencyText)
+                            .foregroundStyle(KitchenTheme.brandForeground)
+                    }
+                }
+                .foregroundStyle(KitchenTheme.textPrimary)
+                .accessibilityHint("修改预算")
+
+                LabeledContent {
+                    Text(currentMonthSpent.currencyText)
+                } label: {
+                    legendLabel("已支出", color: spentColor)
+                }
+                if pendingShoppingEstimate > 0 {
+                    LabeledContent {
+                        Text(pendingShoppingEstimate.currencyText)
+                    } label: {
+                        legendLabel("待结算", color: pendingColor)
+                    }
+                }
+            } header: {
+                Menu {
+                    Picker("月份", selection: $selectedMonth) {
+                        ForEach(availableMonths, id: \.self) { month in
+                            Text(monthText(month)).tag(month)
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Text(monthText(selectedMonth))
+                        Image(systemName: "chevron.down")
+                            .font(.caption2)
+                    }
+                }
+                .frame(minHeight: 44)
+                .textCase(nil)
+                .accessibilityLabel("月份，\(monthText(selectedMonth))")
             }
-            .scrollDismissesKeyboard(.interactively)
-            .simultaneousGesture(
-                TapGesture().onEnded {
-                    focusedField = nil
+            .monospacedDigit()
+
+            if !currentMonthPurchaseRecords.isEmpty {
+                Section("采购") {
+                    ForEach(currentMonthPurchaseRecords) { record in
+                        Button { editingPurchaseRecord = record } label: {
+                            LedgerRow(title: record.summaryText,
+                                      subtitle: DateHelper.shortDate(forKey: record.date),
+                                      amount: record.totalAmount)
+                        }
+                    }
+                }
+            }
+
+            if !currentMonthOtherTransactions.isEmpty {
+                Section("其他支出") {
+                    ForEach(currentMonthOtherTransactions) { tx in
+                        Button { editingTransaction = tx } label: {
+                            LedgerRow(title: tx.note.isEmpty ? tx.category : tx.note,
+                                      subtitle: tx.note.isEmpty
+                                        ? DateHelper.shortDate(forKey: tx.date)
+                                        : "\(DateHelper.shortDate(forKey: tx.date)) · \(tx.category)",
+                                      amount: tx.amount)
+                        }
+                    }
+                }
+            }
+
+            if !currentMonthWasteRecords.isEmpty {
+                Section("浪费") {
+                    ForEach(currentMonthWasteRecords) { record in
+                        LedgerRow(title: record.itemName,
+                                  subtitle: DateHelper.shortDate(forKey: record.date),
+                                  amount: record.amount)
+                            // A discard logged by mistake can be taken back.
+                            .swipeActions(edge: .trailing) {
+                                Button("删除", role: .destructive) {
+                                    store.budgetState.wasteRecords.removeAll { $0.id == record.id }
+                                }
+                            }
+                    }
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .background(KitchenTheme.background)
+        .navigationTitle(KitchenRoute.budget.title)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button { showingExpenseForm = true } label: { Image(systemName: "plus") }
+                    .accessibilityLabel("记一笔")
+            }
+        }
+        .sheet(isPresented: $showingExpenseForm) {
+            BudgetEditSheet(transaction: nil, onSave: { tx in
+                store.budgetState.transactions.append(tx)
+                if let date = DateHelper.date(from: tx.date) {
+                    selectedMonth = DateHelper.monthKey(for: date)
+                }
+            })
+        }
+        .sheet(item: $editingPurchaseRecord) { record in
+            PurchaseRecordEditSheet(
+                record: record,
+                onSave: { updated in
+                    let didSave = store.updatePurchaseRecord(updated)
+                    if didSave { store.showToast("库存已同步") }
+                    return didSave
+                },
+                onDelete: {
+                    store.deletePurchaseRecord(record)
+                    store.showToast("库存已回退")
                 }
             )
-            .background(KitchenTheme.background)
-            .navigationTitle("厨房账本")
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Menu {
-                        ForEach(availableMonths, id: \.self) { month in
-                            Button(month) { selectedMonth = month }
-                        }
-                    } label: {
-                        HStack(spacing: 3) {
-                            Text(selectedMonthText)
-                            Image(systemName: "chevron.down")
-                                .font(.caption2)
-                        }
-                    }
+        }
+        .sheet(item: $editingTransaction) { tx in
+            BudgetEditSheet(
+                transaction: tx,
+                onSave: { updated in
+                    guard let index = store.budgetState.transactions.firstIndex(where: { $0.id == updated.id }) else { return }
+                    store.budgetState.transactions[index] = updated
+                },
+                onDelete: {
+                    store.budgetState.transactions.removeAll { $0.id == tx.id }
                 }
-
-                ToolbarItem(placement: .topBarTrailing) {
-                    HStack {
-                        Button { showingBudgetEditor = true } label: { Image(systemName: "slider.horizontal.3") }
-                            .accessibilityLabel("设置预算")
-                        Button { showingExpenseForm = true } label: { Image(systemName: "plus") }
-                            .accessibilityLabel("记录支出")
-                    }
-                }
-
-                ToolbarItemGroup(placement: .keyboard) {
-                    Spacer()
-                    Button("完成") {
-                        focusedField = nil
-                    }
-                }
-            }
-            .sheet(isPresented: $showingExpenseForm) {
-                NavigationStack {
-                    Form {
-                        HStack(spacing: 10) {
-                            TextField("金额", text: $form.amount)
-                                .textFieldStyle(.roundedBorder)
-                                .keyboardType(.decimalPad)
-                                .focused($focusedField, equals: .amount)
-
-                            Picker("分类", selection: $form.category) {
-                                ForEach(KitchenData.budgetCategories, id: \.self) { Text($0).tag($0) }
-                            }
-                            .pickerStyle(.menu)
-                        }
-
-                        TextField("备注（可选）", text: $form.note)
-                            .textFieldStyle(.roundedBorder)
-                            .focused($focusedField, equals: .note)
-                            .submitLabel(.done)
-
-                        DatePicker("日期", selection: $expenseDate, displayedComponents: .date)
-                        FilledButton(title: "记录支出") { addTransaction() }
-                            .disabled((Double(form.amount) ?? 0) <= 0)
-                    }
-                    .navigationTitle("记录支出")
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar { ToolbarItem(placement: .cancellationAction) {
-                        Button("取消") { showingExpenseForm = false }
-                    } }
-                }
-            }
-            .sheet(item: $editingPurchaseRecord) { record in
-                PurchaseRecordEditSheet(
-                    record: record,
-                    onSave: { updated in
-                        let didSave = store.updatePurchaseRecord(updated)
-                        if didSave {
-                            store.showToast("已更新采购记录并同步库存")
-                        }
-                        return didSave
-                    },
-                    onDelete: {
-                        store.deletePurchaseRecord(record)
-                        store.showToast("已删除采购记录并回退库存")
-                    }
-                )
-            }
-            .sheet(item: $editingTransaction) { tx in
-                BudgetEditSheet(
-                    transaction: tx,
-                    onSave: { updated in
-                        guard let index = store.budgetState.transactions.firstIndex(where: { $0.id == updated.id }) else { return }
-                        store.budgetState.transactions[index] = updated
-                        store.showToast("已更新支出记录")
-                    },
-                    onDelete: {
-                        store.budgetState.transactions.removeAll { $0.id == tx.id }
-                        store.showToast("已删除记录")
-                    }
-                )
-            }
-            .sheet(isPresented: $showingBudgetEditor) {
-                BudgetLimitSheet(
-                    currentBudget: store.budgetState.monthlyBudget,
-                    onSave: { newBudget in
-                        store.budgetState.monthlyBudget = newBudget
-                        store.showToast("已更新月预算上限")
-                    }
-                )
+            )
+        }
+        .sheet(isPresented: $showingBudgetEditor) {
+            BudgetLimitSheet(currentBudget: store.budgetState.monthlyBudget) { newBudget in
+                store.budgetState.monthlyBudget = newBudget
             }
         }
     }
-
-    private func addTransaction() {
-        guard let amount = Double(form.amount), amount > 0 else { return }
-        let tx = BudgetTransaction(
-            amount: amount,
-            note: form.note.trimmingCharacters(in: .whitespacesAndNewlines),
-            category: form.category,
-            date: DateHelper.key(for: expenseDate)
-        )
-        store.budgetState.transactions.append(tx)
-        selectedMonth = DateHelper.monthKey(for: expenseDate)
-        showingExpenseForm = false
-        focusedField = nil
-        form.amount = ""
-        form.note = ""
-        store.showToast("已记录支出 \(amount.currencyText)")
-    }
 }
 
-private struct PurchaseRecordRow: View {
-    let record: PurchaseRecord
+private struct LedgerRow: View {
+    let title: String
+    let subtitle: String
+    let amount: Double
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top, spacing: 10) {
-                Image(systemName: "basket.fill")
-                    .foregroundStyle(KitchenTheme.brandForeground)
-                    .frame(width: 34, height: 34)
-                    .background(KitchenTheme.brandCrimson.opacity(0.10), in: Circle())
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(record.summaryText)
-                        .font(.subheadline.weight(.semibold))
-                        .lineLimit(2)
-                    Text("\(record.date) · \(record.itemCount) 项")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-
-                Spacer()
-
-                Text(record.totalAmount.currencyText)
-                    .font(.subheadline.weight(.semibold).monospacedDigit())
-            }
-
-            if !record.items.isEmpty {
-                FlowLayout(spacing: 6) {
-                    ForEach(Array(record.items.prefix(4))) { item in
-                        Text("\(item.name) \(item.quantity)\(item.unit)")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(Color(.tertiarySystemFill), in: Capsule())
-                    }
-                    if record.items.count > 4 {
-                        Text("+\(record.items.count - 4)")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(Color(.tertiarySystemFill), in: Capsule())
-                    }
-                }
-            }
-        }
-        .padding(.vertical, 4)
-    }
-}
-
-private struct OtherExpenseRow: View {
-    let transaction: BudgetTransaction
-
-    var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: "banknote")
-                .foregroundStyle(.secondary)
-                .frame(width: 32, height: 32)
-                .background(Color(.tertiarySystemFill), in: Circle())
-
+        HStack(spacing: KitchenTheme.Spacing.md) {
             VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 5) {
-                    Text(transaction.category)
-                        .font(.subheadline.weight(.medium))
-                    if !transaction.note.isEmpty {
-                        Text(transaction.note)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                }
-                Text(transaction.date)
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
+                Text(title)
+                    .foregroundStyle(KitchenTheme.textPrimary)
+                    .lineLimit(2)
+                Text(subtitle)
+                    .font(.subheadline)
+                    .foregroundStyle(KitchenTheme.textSecondary)
             }
-
             Spacer()
-
-            Text(transaction.amount.currencyText)
-                .font(.subheadline.weight(.semibold).monospacedDigit())
+            Text(amount.currencyText)
+                .monospacedDigit()
+                .foregroundStyle(KitchenTheme.textPrimary)
         }
-        .padding(.vertical, 4)
+        .contentShape(Rectangle())
     }
 }
 
-private struct WasteRecordRow: View {
-    let record: WasteRecord
-
-    var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: "trash")
-                .foregroundStyle(.red)
-                .frame(width: 32, height: 32)
-                .background(KitchenTheme.danger.opacity(0.12), in: Circle())
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(record.itemName)
-                    .font(.subheadline.weight(.medium))
-                Text(record.date)
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-            }
-
-            Spacer()
-
-            Text(record.amount.currencyText)
-                .font(.subheadline.weight(.semibold).monospacedDigit())
-                .foregroundStyle(.red)
-        }
-        .padding(.vertical, 4)
-    }
-}
+// MARK: - Purchase Record Edit
 
 struct PurchaseRecordEditSheet: View {
     @Environment(\.dismiss) private var dismiss
@@ -466,79 +300,72 @@ struct PurchaseRecordEditSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section(footer: Text("保存后会同步更新库存数量和本次采购金额。")) {
-                    DatePicker("采购日期", selection: $date, displayedComponents: .date)
+                Section {
+                    DatePicker("日期", selection: $date, displayedComponents: .date)
                 }
 
-                Section("采购明细") {
+                Section {
                     ForEach($lineItems) { $item in
                         PurchaseLineItemEditor(item: $item)
                     }
-                    .onDelete { offsets in
-                        lineItems.remove(atOffsets: offsets)
-                    }
+                    .onDelete { lineItems.remove(atOffsets: $0) }
 
                     Button {
                         lineItems.append(
-                            PurchaseLineItem(
-                                name: "",
-                                quantity: "1",
-                                unit: "个",
-                                unitPrice: 0,
-                                category: "其他"
-                            )
+                            PurchaseLineItem(name: "", quantity: "1", unit: "个", unitPrice: 0, category: "其他")
                         )
                     } label: {
-                        Label("新增项目", systemImage: "plus.circle.fill")
+                        Label("添加", systemImage: "plus")
                     }
+                } footer: {
+                    Text("修改会同步到库存。")
                 }
 
                 Section {
-                    HStack {
-                        Text("合计")
-                        Spacer()
+                    LabeledContent("合计") {
                         Text(totalAmount.currencyText)
                             .font(.headline.monospacedDigit())
+                            .foregroundStyle(KitchenTheme.textPrimary)
+                    }
+                    if !errorMessage.isEmpty {
+                        Text(errorMessage)
+                            .foregroundStyle(KitchenTheme.danger)
                     }
                 }
 
                 Section {
-                    if !errorMessage.isEmpty {
-                        Text(errorMessage)
-                            .font(.caption)
-                            .foregroundStyle(.red)
-                    }
-
-                    Button("保存修改") {
-                        let updated = PurchaseRecord(
-                            id: record.id,
-                            date: DateHelper.key(for: date),
-                            totalAmount: totalAmount,
-                            items: lineItems
-                        )
-                        if onSave(updated) {
-                            dismiss()
-                        } else {
-                            errorMessage = "请至少保留一条有效的采购项目。"
-                        }
-                    }
-                    .fontWeight(.semibold)
-
-                    Button("删除本次采购", role: .destructive) {
+                    Button("删除", role: .destructive) {
                         onDelete()
                         dismiss()
                     }
                 }
             }
-            .navigationTitle("编辑采购记录")
+            .navigationTitle("采购")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
                 }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") { save() }
+                }
             }
         }
         .presentationDetents([.large])
+    }
+
+    private func save() {
+        let updated = PurchaseRecord(
+            id: record.id,
+            date: DateHelper.key(for: date),
+            totalAmount: totalAmount,
+            items: lineItems
+        )
+        if onSave(updated) {
+            dismiss()
+        } else {
+            errorMessage = "至少保留一项有名称和数量的商品"
+        }
     }
 }
 
@@ -546,62 +373,70 @@ private struct PurchaseLineItemEditor: View {
     @Binding var item: PurchaseLineItem
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            TextField("项目名称", text: $item.name)
-
-            HStack(spacing: 12) {
-                TextField("数量", text: $item.quantity)
-                    .keyboardType(.decimalPad)
-
-                TextField("单位", text: $item.unit)
-                    .textInputAutocapitalization(.never)
-            }
-
-            Picker("分类", selection: $item.category) {
-                ForEach(KitchenData.categories, id: \.self) { category in
-                    Text(category).tag(category)
-                }
-            }
-
+        VStack(alignment: .leading, spacing: KitchenTheme.Spacing.sm) {
             HStack {
-                Text("单价 (€)")
-                Spacer()
-                TextField("0.00", value: $item.unitPrice, format: .number)
+                TextField("名称", text: $item.name)
+                    .fontWeight(.semibold)
+                Picker("分类", selection: $item.category) {
+                    ForEach(KitchenData.categories, id: \.self) { Text($0).tag($0) }
+                }
+                .pickerStyle(.menu)
+                .labelsHidden()
+            }
+
+            HStack(spacing: 6) {
+                TextField("1", text: $item.quantity)
                     .keyboardType(.decimalPad)
                     .multilineTextAlignment(.trailing)
-                    .frame(maxWidth: 120)
+                    .modifier(InlineFieldStyle(width: 56))
+                    .accessibilityLabel("数量")
+                TextField("单位", text: $item.unit)
+                    .textInputAutocapitalization(.never)
+                    .modifier(InlineFieldStyle(width: 52))
+                Text("×")
+                    .foregroundStyle(KitchenTheme.textTertiary)
+                Text("€")
+                TextField("0", value: $item.unitPrice, format: .number)
+                    .keyboardType(.decimalPad)
+                    .multilineTextAlignment(.trailing)
+                    .modifier(InlineFieldStyle(width: 72))
+                    .accessibilityLabel("单价")
+                Spacer(minLength: 0)
+                Text(item.totalCost.currencyText)
             }
-
-            HStack {
-                Spacer()
-                Text("小计 \(item.totalCost.currencyText)")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-            }
+            .font(.subheadline.monospacedDigit())
+            .foregroundStyle(KitchenTheme.textSecondary)
         }
-        .padding(.vertical, 6)
+        .padding(.vertical, KitchenTheme.Spacing.xs)
     }
 }
 
+// MARK: - Expense Edit
+
 struct BudgetEditSheet: View {
     @Environment(\.dismiss) private var dismiss
-    let transaction: BudgetTransaction
+    let transaction: BudgetTransaction?
     let onSave: (BudgetTransaction) -> Void
-    let onDelete: () -> Void
+    var onDelete: (() -> Void)? = nil
 
     @State private var amount: String
     @State private var category: String
     @State private var note: String
     @State private var date: Date
+    @FocusState private var isAmountFocused: Bool
 
-    init(transaction: BudgetTransaction, onSave: @escaping (BudgetTransaction) -> Void, onDelete: @escaping () -> Void) {
+    init(transaction: BudgetTransaction?, onSave: @escaping (BudgetTransaction) -> Void, onDelete: (() -> Void)? = nil) {
         self.transaction = transaction
         self.onSave = onSave
         self.onDelete = onDelete
-        _amount = State(initialValue: transaction.amount.cleanString)
-        _category = State(initialValue: transaction.category)
-        _note = State(initialValue: transaction.note)
-        _date = State(initialValue: DateHelper.date(from: transaction.date) ?? Date())
+        _amount = State(initialValue: transaction?.amount.cleanString ?? "")
+        _category = State(initialValue: transaction?.category ?? "买菜")
+        _note = State(initialValue: transaction?.note ?? "")
+        _date = State(initialValue: transaction.flatMap { DateHelper.date(from: $0.date) } ?? Date())
+    }
+
+    private var parsedAmount: Double? {
+        Double(amount).flatMap { $0 > 0 ? $0 : nil }
     }
 
     var body: some View {
@@ -609,12 +444,14 @@ struct BudgetEditSheet: View {
             Form {
                 Section {
                     HStack {
-                        Text("金额")
-                        Spacer()
+                        Text("€")
+                            .foregroundStyle(KitchenTheme.textSecondary)
                         TextField("0.00", text: $amount)
                             .keyboardType(.decimalPad)
-                            .multilineTextAlignment(.trailing)
+                            .focused($isAmountFocused)
                     }
+                    .font(.title2.weight(.semibold).monospacedDigit())
+
                     Picker("分类", selection: $category) {
                         ForEach(KitchenData.budgetCategories, id: \.self) { Text($0).tag($0) }
                     }
@@ -622,37 +459,45 @@ struct BudgetEditSheet: View {
                     DatePicker("日期", selection: $date, displayedComponents: .date)
                 }
 
-                Section {
-                    Button("保存修改") {
-                        guard let amt = Double(amount), amt > 0 else { return }
-                        onSave(BudgetTransaction(
-                            id: transaction.id,
-                            amount: amt,
-                            note: note.trimmingCharacters(in: .whitespacesAndNewlines),
-                            category: category,
-                            date: DateHelper.key(for: date)
-                        ))
-                        dismiss()
-                    }
-                    .fontWeight(.semibold)
-
-                    Button("删除记录", role: .destructive) {
-                        onDelete()
-                        dismiss()
+                if let onDelete {
+                    Section {
+                        Button("删除", role: .destructive) {
+                            onDelete()
+                            dismiss()
+                        }
                     }
                 }
             }
-            .navigationTitle("编辑支出")
+            .navigationTitle(transaction == nil ? "记一笔" : "支出")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
                 }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(transaction == nil ? "添加" : "保存") { save() }
+                        .disabled(parsedAmount == nil)
+                }
             }
+            .onAppear { if transaction == nil { isAmountFocused = true } }
         }
-        .presentationDetents([.medium])
+        .presentationDetents([.medium, .large])
+    }
+
+    private func save() {
+        guard let parsedAmount else { return }
+        onSave(BudgetTransaction(
+            id: transaction?.id ?? UUID(),
+            amount: parsedAmount,
+            note: note.trimmingCharacters(in: .whitespacesAndNewlines),
+            category: category,
+            date: DateHelper.key(for: date)
+        ))
+        dismiss()
     }
 }
+
+// MARK: - Monthly Budget
 
 struct BudgetLimitSheet: View {
     @Environment(\.dismiss) private var dismiss
@@ -660,6 +505,7 @@ struct BudgetLimitSheet: View {
     let onSave: (Double) -> Void
 
     @State private var amount: String
+    @FocusState private var isFocused: Bool
 
     init(currentBudget: Double, onSave: @escaping (Double) -> Void) {
         self.currentBudget = currentBudget
@@ -670,32 +516,31 @@ struct BudgetLimitSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section(footer: Text("用于计算本月预算余量。")) {
-                    HStack {
-                        Text("预算金额 (€)")
-                        Spacer()
-                        TextField("300", text: $amount)
-                            .keyboardType(.decimalPad)
-                            .multilineTextAlignment(.trailing)
-                    }
+                HStack {
+                    Text("€")
+                        .foregroundStyle(KitchenTheme.textSecondary)
+                    TextField("300", text: $amount)
+                        .keyboardType(.decimalPad)
+                        .focused($isFocused)
                 }
-
-                Section {
-                    Button("保存") {
-                        guard let newBudget = Double(amount), newBudget > 0 else { return }
-                        onSave(newBudget)
-                        dismiss()
-                    }
-                    .fontWeight(.semibold)
-                }
+                .font(.title2.weight(.semibold).monospacedDigit())
             }
-            .navigationTitle("设置月预算上限")
+            .navigationTitle("月预算")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
                 }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") {
+                        guard let newBudget = Double(amount), newBudget > 0 else { return }
+                        onSave(newBudget)
+                        dismiss()
+                    }
+                    .disabled((Double(amount) ?? 0) <= 0)
+                }
             }
+            .onAppear { isFocused = true }
         }
         .presentationDetents([.medium])
     }

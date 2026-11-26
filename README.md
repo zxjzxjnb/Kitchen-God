@@ -1,100 +1,34 @@
-# Kitchen Manager
+# 灶王爷 · Kitchen God
 
-Kitchen Manager is a SwiftUI iOS app for managing a household kitchen workflow: deciding what to cook, tracking what is already in stock, planning shopping trips, and understanding monthly kitchen spending.
+[![Kitchen God, a SwiftUI kitchen companion. The welcome screen pairs a Kitchen God print with the Chinese solar term. The kitchen dashboard shows today’s meals.](docs/screenshots/cover.jpg)](docs/screenshots/cover.jpg)
 
-The app includes an AI cooking assistant named Zao Wangye. It can generate recipes from a dish name, suggest meals based on current inventory, identify missing ingredients, and sync those ingredients into the shopping list.
+**“今晚吃什么？”** 灶王爷从家里已有的食材出发，帮你想菜、补齐缺料，把晚饭安排到桌上。
 
-## Features
+Kitchen God is a Chinese-language iOS app for deciding what to cook with the food already at home. Ask the kitchen god for dinner ideas, check what each dish needs, then confirm a plan. A searchable cookbook also works offline.
 
-- **Home dashboard**: summarizes today's meals, pending shopping items, budget status, hydration progress, and inventory alerts.
-- **Meal planning**: plans breakfast, lunch, dinner, and drinks across a weekly schedule.
-- **AI recipe assistant**: generates recipes, recommends dishes from available ingredients, and marks ingredients that need to be purchased.
-- **Shopping list**: tracks items, quantities, categories, shopping days, estimated costs, and completed purchases.
-- **Inventory management**: stores ingredient quantities, units, categories, unit prices, freshness windows, expiration dates, and low-stock thresholds.
-- **Alert system**: detects expired items, soon-to-expire items, stale ingredients, and low-stock inventory.
-- **Budget tracking**: records monthly budget, purchase transactions, waste costs, and shopping estimates.
-- **Local persistence**: saves app state as JSON in the user's Documents directory.
+## From a question to dinner
 
-## Tech Stack
+| What can I make? | How do I cook it? |
+| --- | --- |
+| [![A dinner suggestion for tomato and eggs shows the servings, cooking time and three eggs to buy.](docs/screenshots/proposal.png)](docs/screenshots/proposal.png) | [![The offline cookbook shows the ingredients, quantities, pantry staples and four cooking steps for tomato and eggs.](docs/screenshots/recipe.png)](docs/screenshots/recipe.png) |
+| A proposal for two compares the recipe with the pantry. Here, the tomatoes are on hand and three eggs go on the shopping list after confirmation. | The same recipe opens as a cooking page with the quantities and steps together. You can find it by dish name or ingredient. |
 
-- **Language**: Swift
-- **UI**: SwiftUI
-- **State management**: `@Observable` with environment injection
-- **Core store**: `KitchenStore`
-- **AI integration**: `AIChefEngine`, using an OpenAI Chat Completions-compatible API
-- **Inventory alerts**: `AlertEngine`
-- **Local data rules**: `KitchenData` for ingredient categories, unit guesses, name normalization, and estimated prices
-- **Secret storage**: API keys are stored in the system Keychain instead of the app's JSON state file
-- **Regression tests**: `KitchenManagerTests` XCTest target for core inventory, checkout, meal, and date rules
+The welcome page pairs a woodcut-style portrait of 灶王爷 with the current solar term. The kitchen dashboard brings the day’s meals, expiring food and hydration into one view. [Welcome screen](docs/screenshots/welcome.png) · [Kitchen dashboard](docs/screenshots/kitchen.png)
 
-## Architecture
+All four screens were captured on an iPhone 17 Pro simulator with sample kitchen data. The conversation uses a local demonstration prompt and the app’s recipe and inventory checks.
 
-The app centers on `KitchenStore`, which coordinates the main product flows:
+## Run it
 
-- Loading and saving inventory, shopping, meal planning, budget, hydration, and AI settings.
-- Syncing missing recipe ingredients into the shopping list.
-- Merging checked shopping items into inventory after checkout.
-- Recording purchase transactions and updating the monthly kitchen budget.
-- Reversing inventory and budget effects when purchase records are edited or deleted.
-- Computing dashboard metrics such as alert count, pending shopping cost, and projected budget remaining.
+1. Clone this repository and open `Kitchen Manager.xcodeproj` in Xcode. Choose the **Kitchen Manager** scheme and an iPhone simulator running iOS 26.2 or later. The portfolio build was tested with Xcode 26.5.
+2. Run the app. Tap **翻开家常菜谱 → 番茄炒蛋** to see the illustrated recipe and compare its ingredients with the sample pantry.
+3. For a live conversation, tap **连接模型，开始对话** and enter your API key, model and OpenAI-compatible endpoint. The key is stored in Keychain. Chat sends the relevant kitchen context to the endpoint you choose.
 
-`AlertEngine` is kept separate from the store so expiration, freshness, and low-stock rules are easier to test and maintain. `AIChefEngine` handles the network request and JSON parsing for recipe generation and inventory-based suggestions.
+## Inside the app
 
-## Project Structure
+- **SwiftUI and Observation** connect chat, the meal planner, the pantry, shopping and the budget to a shared kitchen store.
+- **Confirmed changes** link a proposed meal to a date and shopping list. Each committed action gets a receipt that can be used to undo it while the relevant records still match.
+- **Local storage** keeps kitchen records and conversation history on the device. XCTest covers inventory, recipe evaluation, persistence, confirmation and undo. Run the tests with **Product → Test**.
 
-```text
-Kitchen Manager/
-├── README.md
-├── Kitchen Manager.xcodeproj/
-├── Kitchen ManagerTests/
-└── Kitchen Manager/
-    ├── Kitchen_ManagerApp.swift
-    ├── ContentView.swift
-    ├── HomePage.swift
-    ├── MealPlanPage.swift
-    ├── ShoppingPage.swift
-    ├── InventoryPage.swift
-    ├── BudgetPage.swift
-    ├── KitchenStore.swift
-    ├── AIChefEngine.swift
-    ├── AlertEngine.swift
-    ├── Models.swift
-    ├── KitchenData.swift
-    └── Assets.xcassets/
-```
+[Architecture, model configuration and simulator preview options](docs/engineering.md)
 
-## Running the App
-
-1. Open `Kitchen Manager/Kitchen Manager.xcodeproj` in Xcode.
-2. Select an iOS simulator or a physical device.
-3. Build and run the `Kitchen Manager` target.
-
-The Xcode project currently sets `IPHONEOS_DEPLOYMENT_TARGET = 26.2`. If your local Xcode or iOS SDK does not support that target, adjust the deployment target in the Xcode project settings before building.
-
-## AI Configuration
-
-Open the in-app settings screen to configure:
-
-- API key
-- Base URL, for example `https://api.openai.com/v1`
-- Model name, for example `gpt-4o-mini` or another OpenAI-compatible chat model
-
-`AIChefEngine` appends `/chat/completions` when needed and requests JSON responses so the app can parse dish names, cooking tips, and ingredient lists.
-
-The API key is stored in the system Keychain. Base URL and model settings remain in the app's local JSON state because they are not secrets.
-
-## Data Persistence
-
-On first launch, the app loads sample inventory, shopping, meal planning, and budget data. User changes are saved automatically to:
-
-```text
-~/Documents/kitchen_data.json
-```
-
-The saved state includes inventory items, shopping list state, weekly meal plans, budget records, hydration records, and non-secret AI settings. API keys are not written to this JSON file.
-
-Unreadable saved data is preserved as a timestamped `kitchen_data.corrupt-*.json` backup before the app falls back to sample data. Writes use atomic replacement.
-
-## Project Status
-
-Kitchen Manager is an end-to-end iOS prototype rather than a static UI mock. It includes real local state management, cross-feature synchronization, budget and inventory logic, configurable AI recipe generation, and focused XCTest coverage for the core business rules.
+The three kitchen illustrations were made with AI image generation. The display type is a subset of Noto Serif SC. [Illustrations, prompts and font credit](docs/artwork.md)
