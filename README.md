@@ -11,7 +11,7 @@ Kitchen God is a Chinese-language iOS app for deciding what to cook with the foo
 | What can I make? | How do I cook it? |
 | --- | --- |
 | [![A dinner suggestion for tomato and eggs shows the servings, cooking time and three eggs to buy.](docs/screenshots/proposal.png)](docs/screenshots/proposal.png) | [![The offline cookbook shows the ingredients, quantities, pantry staples and four cooking steps for tomato and eggs.](docs/screenshots/recipe.png)](docs/screenshots/recipe.png) |
-| A proposal for two compares the recipe with the pantry. Here, the tomatoes are on hand and three eggs go on the shopping list after confirmation. | The same recipe opens as a cooking page with the quantities and steps together. You can find it by dish name or ingredient. |
+| A proposal for two compares the recipe with the pantry. Here, the tomatoes are on hand and three eggs are missing. Confirming the meal checks the shopping list for anything already on order. | The same recipe opens as a cooking page with the quantities and steps together. You can find it by dish name or ingredient. |
 
 The welcome page pairs a woodcut-style portrait of 灶王爷 with the current solar term. The kitchen dashboard brings the day’s meals, expiring food and hydration into one view. [Welcome screen](docs/screenshots/welcome.png) · [Kitchen dashboard](docs/screenshots/kitchen.png)
 
